@@ -30,6 +30,8 @@ type Sweep struct {
 	Project   string      `json:"project"`
 	BaseModel string      `json:"base_model"` // 基模 name@version
 	Dataset   string      `json:"dataset"`    // 数据集 name@version（F-T-04 血缘联动）
+	Image     string      `json:"image,omitempty"` // trial 容器镜像（jobs.Spec 必填透传）
+	GPUs      int         `json:"gpus"`            // 每 trial 卡数（0=CPU 联测）
 	Backend   string      `json:"backend"`    // grid（内置）| optuna | raytune
 	Status    string      `json:"status"`     // running / done / aborted
 	Trials    []TrialSpec `json:"trials"`     // 试验组（grid 展开或后端建议）
@@ -55,6 +57,8 @@ type SweepSpecYAML struct {
 	Project   string `yaml:"project" json:"project"`
 	BaseModel string `yaml:"base_model" json:"base_model"`
 	Dataset   string `yaml:"dataset" json:"dataset"`
+	Image     string `yaml:"image" json:"image"`     // trial 容器镜像（jobs.Spec 必填）
+	GPUs      int    `yaml:"gpus" json:"gpus"`       // 每 trial 卡数（0=CPU 联测）
 	Backend   string `yaml:"backend" json:"backend"`   // grid | optuna | raytune
 	Template  string `yaml:"template" json:"template"` // LoRA 档位模板名（空=自定义 trials）
 	// Grid 网格空间：每参数的档位列表（笛卡尔积展开为 trials）
@@ -157,6 +161,19 @@ CREATE TABLE IF NOT EXISTS hpo_sweeps (
 )`); err != nil {
 		return nil, err
 	}
+	// image/gpus 列（幂等迁移；trial 容器与卡数面）
+	var colImg string
+	_ = db.QueryRow(`SELECT name FROM pragma_table_info('hpo_sweeps') WHERE name='image'`).Scan(&colImg)
+	if colImg == "" {
+		if _, err := db.Exec(`ALTER TABLE hpo_sweeps ADD COLUMN image TEXT NOT NULL DEFAULT ''`); err != nil &&
+			!strings.Contains(err.Error(), "duplicate") {
+			return nil, err
+		}
+		if _, err := db.Exec(`ALTER TABLE hpo_sweeps ADD COLUMN gpus INTEGER NOT NULL DEFAULT 1`); err != nil &&
+			!strings.Contains(err.Error(), "duplicate") {
+			return nil, err
+		}
+	}
 	return &Store{DB: db}, nil
 }
 
@@ -202,9 +219,9 @@ func (s *Store) Create(spec SweepSpecYAML) (*Sweep, error) {
 	}
 	n := now()
 	tj, _ := jsonMarshal(trials)
-	res, err := s.DB.Exec(`INSERT INTO hpo_sweeps (name,project,base_model,dataset,backend,status,trials,template,created_at,updated_at)
-		VALUES (?,?,?,?,?,'running',?,?,?,?)`,
-		spec.Name, spec.Project, spec.BaseModel, spec.Dataset, backend, tj, spec.Template, n, n)
+	res, err := s.DB.Exec(`INSERT INTO hpo_sweeps (name,project,base_model,dataset,backend,status,trials,template,image,gpus,created_at,updated_at)
+		VALUES (?,?,?,?,?,'running',?,?,?,?,?,?)`,
+		spec.Name, spec.Project, spec.BaseModel, spec.Dataset, backend, tj, spec.Template, spec.Image, spec.GPUs, n, n)
 	if err != nil {
 		return nil, err
 	}
@@ -238,8 +255,8 @@ func (sw *Sweep) TrialJobs() []TrialJobSpec {
 			SweepID: sw.ID, Trial: tr,
 			JobYAML: map[string]any{
 				"kind": "train", "project": sw.Project, "name": fmt.Sprintf("%s-t%d", sw.Name, tr.Index),
-				"gpus": 1, "nodes": 1, "command": cmd,
-				"dataset": sw.Dataset,
+				"gpus": sw.GPUs, "nodes": 1, "command": cmd,
+				"dataset": sw.Dataset, "image": sw.Image,
 			},
 		})
 	}
@@ -267,9 +284,9 @@ func (sw *Sweep) commandTemplate() string {
 func (s *Store) Get(id int64) (*Sweep, error) {
 	sw := &Sweep{}
 	var trialsJSON string
-	err := s.DB.QueryRow(`SELECT id,name,project,base_model,dataset,backend,status,trials,template,created_at,updated_at
+	err := s.DB.QueryRow(`SELECT id,name,project,base_model,dataset,backend,status,trials,template,COALESCE(image,''),COALESCE(gpus,1),created_at,updated_at
 		FROM hpo_sweeps WHERE id=?`, id).
-		Scan(&sw.ID, &sw.Name, &sw.Project, &sw.BaseModel, &sw.Dataset, &sw.Backend, &sw.Status, &trialsJSON, &sw.Template, &sw.CreatedAt, &sw.UpdatedAt)
+		Scan(&sw.ID, &sw.Name, &sw.Project, &sw.BaseModel, &sw.Dataset, &sw.Backend, &sw.Status, &trialsJSON, &sw.Template, &sw.Image, &sw.GPUs, &sw.CreatedAt, &sw.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("sweep %d 不存在", id)
 	}
@@ -281,7 +298,7 @@ func (s *Store) Get(id int64) (*Sweep, error) {
 }
 
 func (s *Store) List() ([]Sweep, error) {
-	rows, err := s.DB.Query(`SELECT id,name,project,base_model,dataset,backend,status,trials,template,created_at,updated_at
+	rows, err := s.DB.Query(`SELECT id,name,project,base_model,dataset,backend,status,trials,template,COALESCE(image,''),COALESCE(gpus,1),created_at,updated_at
 		FROM hpo_sweeps ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
@@ -291,7 +308,7 @@ func (s *Store) List() ([]Sweep, error) {
 	for rows.Next() {
 		var sw Sweep
 		var trialsJSON string
-		if err := rows.Scan(&sw.ID, &sw.Name, &sw.Project, &sw.BaseModel, &sw.Dataset, &sw.Backend, &sw.Status, &trialsJSON, &sw.Template, &sw.CreatedAt, &sw.UpdatedAt); err != nil {
+		if err := rows.Scan(&sw.ID, &sw.Name, &sw.Project, &sw.BaseModel, &sw.Dataset, &sw.Backend, &sw.Status, &trialsJSON, &sw.Template, &sw.Image, &sw.GPUs, &sw.CreatedAt, &sw.UpdatedAt); err != nil {
 			return nil, err
 		}
 		_ = jsonUnmarshal([]byte(trialsJSON), &sw.Trials)
