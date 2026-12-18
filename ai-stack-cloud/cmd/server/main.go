@@ -669,6 +669,38 @@ func main() {
 		return hosts
 	}
 	jobMgrDone := func(id string) error { return jobMgr.Complete(id, true) }
+	// F-T-02 终态回写：k8s 形态探测 job succeeded≥completions → ReconcileDone 收敛
+	// （Pod Completed 但 jobs 表 running 的缺口——GPU 窗口联测 12-19 发现）。
+	// known=false（job 对象不存在，如被清理）跳过不误判。
+	var jobDoneProbe jobs.JobDoneProbe
+	if strings.EqualFold(*launcherKind, "k8s") {
+		jobDoneProbe = func(jobID string) (bool, bool) {
+			out, err := exec.Command("kubectl", "get", "job", "-n", *k8sNamespace, "pime-job-"+jobID,
+				"-o", "jsonpath={.status.succeeded}:{.spec.completions}").Output()
+			if err != nil || len(out) == 0 {
+				return false, false // job 不存在/被清 → unknown
+			}
+			parts := strings.SplitN(string(out), ":", 2)
+			succ, comp := 0, 1
+			fmt.Sscanf(parts[0], "%d", &succ)
+			if len(parts) > 1 {
+				fmt.Sscanf(parts[1], "%d", &comp)
+			}
+			if comp <= 0 {
+				comp = 1
+			}
+			return succ >= comp, true
+		}
+	}
+	go func() { // 终态收敛 ticker（独立于指标采集，30s）
+		tk2 := time.NewTicker(30 * time.Second)
+		defer tk2.Stop()
+		for range tk2.C {
+			for _, id := range jobMgr.ReconcileDone(jobDoneProbe) {
+				log.Printf("[jobs] %s 终态回写 done（k8s Job succeeded）", id)
+			}
+		}
+	}()
 	go func() {
 		tk := time.NewTicker(60 * time.Second)
 		defer tk.Stop()
