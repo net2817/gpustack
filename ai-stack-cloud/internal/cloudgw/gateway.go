@@ -271,9 +271,31 @@ func (g *Gateway) pickTargetRole(route, wantRole string) (*Target, error) {
 		}
 	}
 	if len(filtered) == 0 {
-		// 池空回落默认 target（无 Role 过滤）——服务连续性优先
+		// 池空回落默认池（无 Role target）——服务连续性优先；不是随机全池
+		//（全池会抽中其他角色实例——decode 请求打到 prefill-only 实例无意义）
 		if wantRole != "" {
-			return g.pickTargetLocked(route, false)
+			var base []Target
+			for _, t := range targets {
+				if t.Role == "" && t.Weight > 0 {
+					base = append(base, t)
+				}
+			}
+			if len(base) > 0 {
+				total := 0
+				for i := range base {
+					total += base[i].Weight
+				}
+				r := g.rng.Intn(total)
+				for i := range base {
+					r -= base[i].Weight
+					if r < 0 {
+						t := base[i]
+						return &t, nil
+					}
+				}
+				t := base[len(base)-1]
+				return &t, nil
+			}
 		}
 		return nil, fmt.Errorf("路由 %q 无可用 target", route)
 	}
