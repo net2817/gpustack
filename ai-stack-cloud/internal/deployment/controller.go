@@ -112,6 +112,15 @@ func (c *Controller) startTimeout() time.Duration {
 	return 300 * time.Second
 }
 
+// startTimeoutFor 部署级启动窗口（F-D1-02 清单 deploy.start_timeout_s 覆盖全局默认；
+// 慢节点/大模型冷启动在清单声明，不改服务端全局配置）。
+func (c *Controller) startTimeoutFor(spec *Spec) time.Duration {
+	if spec != nil && spec.StartTimeoutS > 0 {
+		return time.Duration(spec.StartTimeoutS) * time.Second
+	}
+	return c.startTimeout()
+}
+
 // DefaultProbe 默认健康探测：GET <endpoint>/v1/models 返回 200。
 func DefaultProbe(endpoint string) bool {
 	cl := &http.Client{Timeout: 800 * time.Millisecond}
@@ -195,9 +204,9 @@ func (c *Controller) reconcileOne(d *Deployment) error {
 				r.LastError = ""
 				r.UpdatedAt = nowStr
 				_, _ = c.Store.UpsertReplica(*r)
-			} else if elapsed(r.StartedAt, now) > c.startTimeout() {
+			} else if elapsed(r.StartedAt, now) > c.startTimeoutFor(&d.Spec) {
 				r.Status = ReplicaFailed
-				r.LastError = fmt.Sprintf("启动超时（%s 内未通过健康检查）", c.startTimeout())
+				r.LastError = fmt.Sprintf("启动超时（%s 内未通过健康检查）", c.startTimeoutFor(&d.Spec))
 				r.UpdatedAt = nowStr
 				_, _ = c.Store.UpsertReplica(*r)
 			}

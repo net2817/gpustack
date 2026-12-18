@@ -60,7 +60,8 @@ type Manifest struct {
 		GpuMemUtil     float64  `yaml:"gpu_mem_util,omitempty"`
 		Image          string   `yaml:"image,omitempty"`
 		ExtraArgs      []string `yaml:"extra_args,omitempty"`
-		MaxRestarts    int      `yaml:"max_restarts,omitempty"`
+		MaxRestarts   int      `yaml:"max_restarts,omitempty"`
+		StartTimeoutS int      `yaml:"start_timeout_s,omitempty"` // 启动健康检查窗口秒（慢节点/大模型冷启动调大）
 		Labels         map[string]string `yaml:"labels,omitempty"`
 	} `yaml:"deploy"`
 	// Autoscale 内联扩缩容策略（可选；结构与 deployment.AutoscalePolicy 对齐）
@@ -232,6 +233,9 @@ func (m *Manifest) Apply(ex Executor) (*Plan, error) {
 			}
 			if m.Deploy.MaxRestarts > 0 {
 				dep["max_restarts"] = m.Deploy.MaxRestarts
+			}
+			if m.Deploy.StartTimeoutS > 0 {
+				dep["start_timeout_s"] = m.Deploy.StartTimeoutS
 			}
 			if len(m.Deploy.Labels) > 0 {
 				dep["labels"] = m.Deploy.Labels

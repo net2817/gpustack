@@ -64,7 +64,8 @@ type Spec struct {
 	GpuMemUtil     float64           `json:"gpu_mem_util,omitempty"`     // vLLM --gpu-memory-utilization（0 = 引擎默认）
 	ExtraArgs      []string          `json:"extra_args,omitempty"`       // 追加后端参数
 	Labels         map[string]string `json:"labels,omitempty"`           // 调度约束（节点标签）
-	MaxRestarts    int               `json:"max_restarts,omitempty"`     // 单副本最大重启次数（默认 3）
+	MaxRestarts   int               `json:"max_restarts,omitempty"`      // 单副本最大重启次数（默认 3）
+	StartTimeoutS int               `json:"start_timeout_s,omitempty"`   // 启动健康检查窗口秒（默认 300；慢节点/大模型冷启动调大）
 }
 
 // Replica 副本（一个实际运行的引擎实例）。
