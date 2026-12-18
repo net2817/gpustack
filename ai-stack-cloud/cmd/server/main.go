@@ -33,6 +33,7 @@ import (
 	"ai-stack-cloud/internal/cloudgw"
 	"ai-stack-cloud/internal/console"
 	"ai-stack-cloud/internal/deployment"
+	"ai-stack-cloud/internal/datasets"
 	"ai-stack-cloud/internal/drift"
 	"ai-stack-cloud/internal/engineadapter"
 	"ai-stack-cloud/internal/engines"
@@ -660,6 +661,10 @@ func main() {
 	focusExporter := focus.New(st.DB)
 	abuseChecker := abuse.New(st.DB)
 	driftChecker := drift.New(st.DB)
+	dsStore, err := datasets.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("数据集存储: %v", err)
+	}
 	abStore, err := abtest.NewStore(st.DB)
 	if err != nil {
 		log.Fatalf("A/B 实验存储: %v", err)
@@ -677,7 +682,127 @@ func main() {
 		return 0
 	}
 
+	// F-T-04 数据集管理端点（注册/列表/引用/产物）
+	mux.HandleFunc("/api/v1/datasets", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !consoleAdmin(w, r, adminKeyList) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			list, err := dsStore.List()
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			if list == nil {
+				list = []datasets.Dataset{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"datasets": list})
+		case http.MethodPost:
+			var body struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+				Source  string `json:"source"`
+				Rows    int64  `json:"rows"`
+				SizeMB  int64  `json:"size_mb"`
+				Sha256  string `json:"sha256"`
+				Tags    string `json:"tags"`
+			}
+			if json.NewDecoder(r.Body).Decode(&body) != nil {
+				http.Error(w, "body 应为 {name, version, source, rows?, size_mb?, sha256?, tags?}", 400)
+				return
+			}
+			d, err := dsStore.Register(body.Name, body.Version, body.Source, body.Rows, body.SizeMB, body.Sha256, body.Tags)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(d)
+		default:
+			http.Error(w, "仅支持 GET/POST", 405)
+		}
+	})
+	mux.HandleFunc("/api/v1/datasets/artifacts", func(w http.ResponseWriter, r *http.Request) {
+		if !consoleAdmin(w, r, adminKeyList) {
+			return
+		}
+		switch r.Method {
+		case http.MethodPost:
+			var body struct {
+				Kind       string `json:"kind"`
+				Name       string `json:"name"`
+				JobID      string `json:"job_id"`
+				DatasetRef string `json:"dataset_ref"`
+				BaseModel  string `json:"base_model"`
+			}
+			if json.NewDecoder(r.Body).Decode(&body) != nil {
+				http.Error(w, "body 应为 {kind(adapter/checkpoint), name, job_id, dataset_ref?, base_model?}", 400)
+				return
+			}
+			a, err := dsStore.RegisterArtifact(body.Kind, body.Name, body.JobID, body.DatasetRef, body.BaseModel)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(a)
+		case http.MethodGet:
+			name := r.URL.Query().Get("name")
+			ver := r.URL.Query().Get("version")
+			if name == "" || ver == "" {
+				http.Error(w, "name 与 version 必填", 400)
+				return
+			}
+			arts, err := dsStore.ArtifactsOf(name, ver)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if arts == nil {
+				arts = []datasets.Artifact{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"artifacts": arts})
+		default:
+			http.Error(w, "仅支持 GET/POST", 405)
+		}
+	})
 	// F-OB-05 会话级视图（F-I-04 会话层级的数据消费面）：列表 + 单会话轮次明细
+	// F-T-04 数据集血缘：jobs 提交后 dataset=<name@version> → AddRef（引用完整性）
+	// （挂在 Submit 端点处的回调由 console deps 难以插入——用轮询兜底：job 落 running 时补记）
+	go func() {
+		seen := map[string]bool{}
+		for {
+			time.Sleep(30 * time.Second)
+			rows, err := st.DB.Query(`SELECT id, yaml FROM jobs WHERE status IN ('running','queued') AND yaml LIKE '%dataset:%'`)
+			if err != nil {
+				continue
+			}
+			for rows.Next() {
+				var id, yamlRaw string
+				if rows.Scan(&id, &yamlRaw) != nil {
+					continue
+				}
+				if seen[id] {
+					continue
+				}
+				var sp struct {
+					Dataset string `yaml:"dataset" json:"dataset"`
+				}
+				if json.Unmarshal([]byte(yamlRaw), &sp) == nil && strings.Contains(sp.Dataset, "@") {
+					parts := strings.SplitN(sp.Dataset, "@", 2)
+					if len(parts) == 2 {
+						if err := dsStore.AddRef(parts[0], parts[1], id); err == nil {
+							seen[id] = true
+						}
+					}
+				}
+			}
+			rows.Close()
+		}
+	}()
+
 	// F-B-05 A/B 实验（复用灰度层分配；报告三列）与 F-B-02 业务分析视图
 	mux.HandleFunc("/api/v1/abtests", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
