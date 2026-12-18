@@ -52,6 +52,12 @@ type KeyConfig struct {
 	TPMLimit          int64  `json:"tpm_limit"`           // 每分钟 token 上限（0 = 不限）
 	Concurrency       int    `json:"concurrency"`         // 每 Key 并发请求上限（0 = 不限）
 	MonthlyTokenQuota int64  `json:"monthly_token_quota"` // 月度 token 限额（0 = 不限；prompt+completion 累计）
+	// QoS 租户契约（F-B-01，N2，对标 llm-d qos-contract 语义）：饱和时按契约行为可预期。
+	//   PriorityTier 1(高)/2(中)/3(低，默认)——全局并发饱和时分层准入：低层在
+	//   单租户并发上限即拒；高层可越过自己上限到 Burst（保留槽语义，直到全局
+	//   硬顶 Concurrency+Burst）。Retry-After 语义沿用四维限流既有实现。
+	//   QueueBound——排队上界（配合未来 admission queue；v1 只在错误体里声明）。
+	QoS *QoSContract `json:"qos,omitempty"`
 	// ModelAllowlist 项目级资源白名单（F-B-06，N1）：非空 = 本 Key 只能调用列出的路由/模型；
 	// 越权请求 403 + 错误体带 reason（控制台审计记录于 console 层的 audit_log）。
 	// 空列表 = 不限（向后兼容：存量 Key 行为零变化）。
@@ -325,12 +331,35 @@ func (g *Gateway) authKey(r *http.Request) (*KeyConfig, string) {
 			return nil, fmt.Sprintf("TPM 限流（%s 每分钟 %d tokens），请 %ds 后重试", k.Name, k.TPMLimit, int(wait.Seconds())+1)
 		}
 	}
-	// 每 Key 并发上限：请求进入时 +1（finish 减），超限拒绝
-	if k.Concurrency > 0 && g.inflight[key] >= k.Concurrency {
+	// 每 Key 并发上限（F-B-01 分层语义）：普通层到上限即拒；高层（tier=1）可进
+	// 保留槽到 Concurrency+Burst（饱和时高优先级 P99 不劣化的机制基础）。
+	if cap := k.qosBurstCap(); cap > 0 && g.inflight[key] >= cap {
+		if k.QoS != nil && k.QoS.PriorityTier == 1 && k.QoS.Burst > 0 {
+			return nil, fmt.Sprintf("并发上限（%s tier%d 契约 %d+突发 %d 已满），请稍后重试", k.Name, k.QoS.PriorityTier, k.Concurrency, k.QoS.Burst)
+		}
 		return nil, fmt.Sprintf("并发上限（%s 最多 %d 个同时请求），请稍后重试", k.Name, k.Concurrency)
 	}
 	g.inflight[key]++
 	return k, ""
+}
+
+// QoSContract 租户 QoS 契约（F-B-01）。
+type QoSContract struct {
+	PriorityTier int `json:"priority_tier"`              // 1=高 2=中 3=低（默认；值越低优先级越高）
+	Burst        int `json:"burst,omitempty"`            // 高层饱和时可超并发上限的保留槽数（0=不超）
+	QueueBound   int `json:"queue_bound,omitempty"`      // 排队上界（v1 声明性；admission queue P2 接线）
+}
+
+// qosBurstCap 单 Key 有效并发硬顶 = Concurrency + Burst（仅高层生效）。
+func (k *KeyConfig) qosBurstCap() int {
+	base := k.Concurrency
+	if base <= 0 {
+		base = 0 // 不限并发的 Key 不参与分层（无饱和语义可谈）
+	}
+	if k.QoS != nil && k.QoS.PriorityTier == 1 && k.QoS.Burst > 0 {
+		return base + k.QoS.Burst
+	}
+	return base
 }
 
 // modelAllowed 白名单判定：精确匹配 adapter 名或基路由名（LoRA 请求两个名字任一命中即放行）。

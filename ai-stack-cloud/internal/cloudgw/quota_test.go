@@ -296,3 +296,83 @@ func TestAllowlist_EmptyUnrestricted(t *testing.T) {
 		t.Fatalf("空 allowlist 应不限: %d", w.Code)
 	}
 }
+
+// ---- F-B-01 租户 QoS 契约（N2，P0）：分层并发准入，饱和行为可预期 ----
+
+func slowUpstreamN() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "cmpl-s", "object": "chat.completion", "model": "m1",
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 100, "completion_tokens": 50},
+		})
+	}))
+}
+
+// fillInflight 确定性填充在途计数（authKey 闸门读的就是它——填充即真实饱和态）。
+func fillInflight(g *Gateway, key string, n int) {
+	g.mu.Lock()
+	g.inflight[key] = n
+	g.mu.Unlock()
+}
+
+func postChat(g *Gateway, key string) (int, string) {
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"r1","messages":[{"role":"user","content":"hi"}]}`))
+	r.Header.Set("X-API-Key", key)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	return w.Code, w.Body.String()
+}
+
+// 低层租户：并发 2，inflight 达上限 → 429（无保留槽）。
+func TestQoS_LowTierCappedAtConcurrency(t *testing.T) {
+	up := slowUpstreamN()
+	defer up.Close()
+	g, err := New(&Config{
+		Keys: []KeyConfig{{Key: "low", Name: "low-tenant", Project: "p",
+			Concurrency: 2, QoS: &QoSContract{PriorityTier: 3}}},
+		Routes: map[string][]Target{"r1": {{Model: "m1", Weight: 100, URL: up.URL}}},
+	}, &captureMeter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillInflight(g, "low", 1)
+	if code, _ := postChat(g, "low"); code != 200 {
+		t.Fatalf("inflight=1/2 应放行: %d", code)
+	}
+	fillInflight(g, "low", 2)
+	code, body := postChat(g, "low")
+	if code != 429 {
+		t.Fatalf("inflight=2/2 应 429: %d", code)
+	}
+	if !strings.Contains(body, "并发上限") {
+		t.Fatalf("429 体应含并发上限: %s", body)
+	}
+}
+
+// 高层租户：并发 2 + 突发 3 → 硬顶 5（保留槽语义）；4/5 放行、5/5 满 → 429 + tier 语义。
+func TestQoS_HighTierBurstAllowance(t *testing.T) {
+	up := slowUpstreamN()
+	defer up.Close()
+	g, err := New(&Config{
+		Keys: []KeyConfig{{Key: "high", Name: "high-tenant", Project: "p",
+			Concurrency: 2, QoS: &QoSContract{PriorityTier: 1, Burst: 3, QueueBound: 10}}},
+		Routes: map[string][]Target{"r1": {{Model: "m1", Weight: 100, URL: up.URL}}},
+	}, &captureMeter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillInflight(g, "high", 4)
+	if code, _ := postChat(g, "high"); code != 200 {
+		t.Fatalf("tier1 保留槽内（4<5）应放行: %d", code)
+	}
+	fillInflight(g, "high", 5)
+	code, body := postChat(g, "high")
+	if code != 429 {
+		t.Fatalf("硬顶 5 应 429: %d", code)
+	}
+	if !strings.Contains(body, "tier1") {
+		t.Fatalf("429 体应含 tier 契约语义: %s", body)
+	}
+}

@@ -132,6 +132,10 @@ type Charge struct {
 	CostMu   int64   `json:"cost_mu"` // 微美元
 	RemainMu int64   `json:"remain_mu"`
 	Exceeded bool    `json:"exceeded"` // 扣费后额度耗尽（下一请求将被拒）
+	// F-I-01 KV/prefix 命中折扣明细（N2）：cached tokens 以 price_cached 计价的
+	// 折扣额与折扣率——报表与对账可见「prefix 命中折扣」口径。
+	CachedSavingsUSD float64 `json:"cached_savings_usd,omitempty"` // 折扣额（相对全按 PriceIn 计价的差额）
+	CachedRatioPct   float64 `json:"cached_ratio_pct,omitempty"`   // 命中率 % = cached/prompt（0 输入时不带）
 }
 
 // SetQuota 设置 Key 额度（μ$；unlimited=true 忽略 remain）。prevRemain=-1 保留原值。
@@ -219,6 +223,10 @@ func (s *Store) Charge(args ChargeArgs) (*Charge, error) {
 		return nil, err
 	}
 	costUSD := 0.0
+	var savings struct {
+		USD   float64
+		ratio float64
+	}
 	if ok {
 		pc := price.PriceCached
 		if pc == 0 {
@@ -228,11 +236,26 @@ func (s *Store) Charge(args ChargeArgs) (*Charge, error) {
 		if mul <= 0 {
 			mul = 1
 		}
-		costUSD = (float64(args.Prompt)*price.PriceIn +
+		// F-I-01 口径修正（N2）：vLLM 的 prompt_tokens 是总量（含 cached）——
+		// 非 cached 部分按 PriceIn、cached 部分按 price_cached（prefix 命中折扣）。
+		// 旧公式 Prompt×PriceIn + Cached×PriceCached 把 cached 双算（多收费）。
+		nonCached := args.Prompt - args.Cached
+		if nonCached < 0 {
+			nonCached = 0
+		}
+		costUSD = (float64(nonCached)*price.PriceIn +
 			float64(args.Cached)*pc +
 			float64(args.Completion)*price.PriceOut) / 1_000_000 * mul
+		// 折扣明细：cached 部分若按 PriceIn 计价会贵多少
+		if args.Cached > 0 && pc < price.PriceIn {
+			savings.USD = (float64(args.Cached) * (price.PriceIn - pc)) / 1_000_000 * mul
+			if args.Prompt > 0 {
+				savings.ratio = float64(args.Cached) / float64(args.Prompt) * 100
+			}
+		}
 	}
 	costMu := int64(costUSD * QuotaPerUSD)
+
 
 	remain, used, unlimited, err := s.GetQuota(args.KeyName)
 	if err != nil {
@@ -243,7 +266,8 @@ func (s *Store) Charge(args ChargeArgs) (*Charge, error) {
 		if _, err := s.DB.Exec(`UPDATE key_quota SET used=used+?, updated_at=? WHERE name=?`, costMu, now(), args.KeyName); err != nil {
 			return nil, err
 		}
-		return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: -1}, nil
+			return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: -1,
+			CachedSavingsUSD: savings.USD, CachedRatioPct: savings.ratio}, nil
 	}
 	// 无额度记录 = 该 Key 未启用计费（与 IsExceeded 口径一致）：
 	// 不建行、不扣减（只回 cost 供日志/计量），否则首次请求后会凭空建出 remain=0 的行 → 后续全 429。
@@ -252,7 +276,8 @@ func (s *Store) Charge(args ChargeArgs) (*Charge, error) {
 		return nil, err
 	}
 	if hasRow == 0 {
-		return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: 0}, nil
+		return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: 0,
+			CachedSavingsUSD: savings.USD, CachedRatioPct: savings.ratio}, nil
 	}
 	newRemain := remain - costMu
 	newUsed := used + costMu
@@ -260,7 +285,8 @@ func (s *Store) Charge(args ChargeArgs) (*Charge, error) {
 		newRemain, newUsed, now(), args.KeyName); err != nil {
 		return nil, err
 	}
-	return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: newRemain, Exceeded: newRemain <= 0 && costMu > 0}, nil
+	return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: newRemain, Exceeded: newRemain <= 0 && costMu > 0,
+		CachedSavingsUSD: savings.USD, CachedRatioPct: savings.ratio}, nil
 }
 
 // IsExceeded Key 是否已超额度（网关请求前检查；unlimited/无记录 → false）。

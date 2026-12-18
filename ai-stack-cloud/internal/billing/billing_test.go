@@ -70,12 +70,20 @@ func TestChargeFormula(t *testing.T) {
 	if ch.CostUSD < 0.00099 || ch.CostUSD > 0.00101 {
 		t.Errorf("cost=%v", ch.CostUSD)
 	}
-	// 缓存价：cached 用 price_cached（0=按 in）
+	// 缓存价（F-I-01 口径修正后）：prompt=总量含 cached——
+	// nonCached=0.5M×1.0 + cached=0.5M×0.25 + out=1M×2.0 = 0.5+0.125+2.0 = 2.625 USD
+	// （旧公式把 cached 双算成 1.0+0.125+2.0=3.125——多收 $0.5）
+	// 折扣 = cached×(PriceIn-PriceCached)/1M = 0.5M×0.75 = $0.375
 	_ = s.SetPrice(ModelPrice{Model: "mc", PriceIn: 1.0, PriceCached: 0.25, PriceOut: 2.0})
 	ch2, _ := s.Charge(ChargeArgs{KeyName: "k1", Model: "mc", Prompt: 1_000_000, Cached: 500_000, Completion: 1_000_000})
-	// 1.0 + 0.25*0.5 + 2.0 = 3.125 USD
-	if ch2.CostUSD < 3.12 || ch2.CostUSD > 3.13 {
-		t.Errorf("缓存计费 cost=%v", ch2.CostUSD)
+	if ch2.CostUSD < 2.62 || ch2.CostUSD > 2.63 {
+		t.Errorf("缓存计费 cost=%v（应为 2.625：prompt 总量口径，cached 不双算）", ch2.CostUSD)
+	}
+	if ch2.CachedSavingsUSD < 0.374 || ch2.CachedSavingsUSD > 0.376 {
+		t.Errorf("折扣明细=%v（应为 0.375：cached×(in-cached)/1M）", ch2.CachedSavingsUSD)
+	}
+	if ch2.CachedRatioPct < 49.9 || ch2.CachedRatioPct > 50.1 {
+		t.Errorf("命中率=%v（应为 50%%）", ch2.CachedRatioPct)
 	}
 }
 
@@ -157,5 +165,48 @@ func TestChargeNoQuotaRowKeepsBillingOff(t *testing.T) {
 	ch2, _ := s.Charge(ChargeArgs{KeyName: "k-row", Model: "m", Prompt: 1_000_000, Completion: 0})
 	if !ch2.Exceeded {
 		t.Errorf("有记录 Key 扣完应 Exceeded: %+v", ch2)
+	}
+}
+
+// ---- F-I-01 KV/prefix 命中折扣明细（N2，P0）：计费出折扣额与命中率 ----
+
+// cached tokens 按 price_cached 计价：折扣额 = cached×(PriceIn-PriceCached)/1M×mul；
+// 命中率 = cached/prompt×100。
+func TestChargeCachedSavingsDetail(t *testing.T) {
+	s := newStore(t)
+	if err := s.SetPrice(ModelPrice{Model: "kv-route", PriceIn: 1.0, PriceCached: 0.25, PriceOut: 2.0, Multiplier: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// 100 prompt（总量）其中 40 cached + 10 out：
+	// nonCached=60×1/1M + cached=40×0.25/1M + out=10×2/1M = 60+10+20 = 90e-6 = $0.00009
+	// 折扣 = 40×(1-0.25)/1M = 30e-6 = $0.00003（相对全按 PriceIn 的 120e-6 差额）
+	// 命中率 = 40/100 = 40%
+	c, err := s.Charge(ChargeArgs{KeyName: "kv-key", Model: "kv-route", Prompt: 100, Cached: 40, Completion: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.CostUSD < 0.0000899 || c.CostUSD > 0.0000901 {
+		t.Fatalf("cost 应 0.00009: %v", c.CostUSD)
+	}
+	if c.CachedSavingsUSD < 0.0000299 || c.CachedSavingsUSD > 0.0000301 {
+		t.Fatalf("折扣额应 0.00003: %v", c.CachedSavingsUSD)
+	}
+	if c.CachedRatioPct < 39.9 || c.CachedRatioPct > 40.1 {
+		t.Fatalf("命中率应 40%%: %v", c.CachedRatioPct)
+	}
+}
+
+// 无缓存命中请求不带折扣明细（omitempty）。
+func TestChargeNoCacheNoDetail(t *testing.T) {
+	s := newStore(t)
+	if err := s.SetPrice(ModelPrice{Model: "kv-route2", PriceIn: 1.0, PriceOut: 2.0}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.Charge(ChargeArgs{KeyName: "kv-key2", Model: "kv-route2", Prompt: 100, Cached: 0, Completion: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.CachedSavingsUSD != 0 || c.CachedRatioPct != 0 {
+		t.Fatalf("无缓存不应有折扣明细: %+v", c)
 	}
 }

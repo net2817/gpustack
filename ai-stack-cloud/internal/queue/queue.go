@@ -14,6 +14,8 @@ package queue
 
 import (
 	"database/sql"
+	"math"
+	"sort"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -66,6 +68,111 @@ type Queue struct {
 	// NowFn / ETA 参数
 	NowFn    func() time.Time
 	AvgTaskS int // 单任务平均占用秒数（ETA 估算用，默认 600）
+
+	// F-T-01 公平共享（Slurm fairshare 语义，N2）：
+	//   FairshareEnabled 排队序按「历史用量衰减值」排序——历史占用多者在争抢时靠后；
+	//   DecayHalfLife 衰减半衰期（0=12h 默认）：score = Σ gpu_seconds × 0.5^(age/halflife)。
+	//   只影响同优先级内的排队序；推理>训练的类级序与抢占语义不变（F-C03）。
+	FairshareEnabled bool
+	DecayHalfLife    time.Duration
+	usageMu          sync.Mutex
+	usage            map[string]*usageRecord // project → 历史用量样本
+}
+
+// usageRecord 项目历史用量（衰减分）。
+type usageRecord struct {
+	samples []usageSample // [(时刻, gpu_seconds)]
+}
+
+type usageSample struct {
+	at   time.Time
+	gpuS float64
+}
+
+// SetFairshare 开启公平共享（halfLife 0 = 12h 默认）。
+func (q *Queue) SetFairshare(halfLife time.Duration) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.FairshareEnabled = true
+	if halfLife <= 0 {
+		halfLife = 12 * time.Hour
+	}
+	q.DecayHalfLife = halfLife
+	if q.usage == nil {
+		q.usage = map[string]*usageRecord{}
+	}
+}
+
+// RecordGPUSeconds 记账：任务结束/抢占时累加项目用量（gpu_seconds）。
+func (q *Queue) RecordGPUSeconds(project string, gpuSeconds float64) {
+	if gpuSeconds <= 0 {
+		return
+	}
+	q.usageMu.Lock()
+	defer q.usageMu.Unlock()
+	if q.usage == nil {
+		q.usage = map[string]*usageRecord{}
+	}
+	r, ok := q.usage[project]
+	if !ok {
+		r = &usageRecord{}
+		q.usage[project] = r
+	}
+	r.samples = append(r.samples, usageSample{at: q.NowFn(), gpuS: gpuSeconds})
+}
+
+// decayedScore 项目衰减用量分（0 = 无历史，最公平）。
+func (q *Queue) decayedScore(project string, now time.Time) float64 {
+	q.usageMu.Lock()
+	defer q.usageMu.Unlock()
+	r, ok := q.usage[project]
+	if !ok {
+		return 0
+	}
+	hl := q.DecayHalfLife
+	if hl <= 0 {
+		hl = 12 * time.Hour
+	}
+	var score float64
+	keep := r.samples[:0]
+	for _, smp := range r.samples {
+		age := now.Sub(smp.at)
+		if age > 8*hl { // 衰减后 <0.4%，清理保内存
+			continue
+		}
+		keep = append(keep, smp)
+		score += smp.gpuS * math.Pow(0.5, age.Hours()/hl.Hours())
+	}
+	r.samples = keep
+	return score
+}
+
+// reorderFairshare 同优先级内按衰减分排序（低分在前）。推理类保持在训练类之前（F-C03）。
+func (q *Queue) reorderFairshare(now time.Time) {
+	if !q.FairshareEnabled || len(q.waiting) < 2 {
+		return
+	}
+	infer := make([]Entry, 0, len(q.waiting))
+	train := make([]Entry, 0, len(q.waiting))
+	for _, e := range q.waiting {
+		if e.Class == ClassInfer {
+			infer = append(infer, e)
+		} else {
+			train = append(train, e)
+		}
+	}
+	byScore := func(list []Entry) {
+		sort.SliceStable(list, func(i, j int) bool {
+			si, sj := q.decayedScore(list[i].Project, now), q.decayedScore(list[j].Project, now)
+			if si != sj {
+				return si < sj
+			}
+			return list[i].Submitted.Before(list[j].Submitted)
+		})
+	}
+	byScore(infer)
+	byScore(train)
+	q.waiting = append(infer, train...)
 }
 
 // New 创建队列（内存队列 + DB 记账；重启恢复由 jobs 表完成，见 Restore）。
@@ -141,6 +248,7 @@ func (q *Queue) Submit(e Entry) (*Position, error) {
 	}
 	// 超配额 → 排队
 	q.waiting = append(q.waiting, e)
+	q.reorderFairshare(q.NowFn()) // F-T-01：历史占用多者靠后
 	idx := len(q.waiting) - 1
 	return &Position{
 		Entry:      e,
