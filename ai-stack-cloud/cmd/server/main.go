@@ -495,6 +495,20 @@ func main() {
 	}
 	groupsFn := func(subject string) []string { return authGroups[subject] }
 	jobLauncher := pickLauncher(*launcherKind, *k8sNamespace)
+	// F-T-05 k8s 采集函数：kubectl 找到 job 的 Pod（label job-name=pime-job-<id>）后 exec cat。
+	// nil = 非 k8s 形态（ticker 走 docker exec）。
+	var k8sExecCat func(jobID string) ([]byte, error)
+	if strings.EqualFold(*launcherKind, "k8s") {
+		k8sExecCat = func(jobID string) ([]byte, error) {
+			pod, perr := exec.Command("kubectl", "get", "pods", "-n", *k8sNamespace,
+				"-l", "job-name=pime-job-"+jobID, "-o", "jsonpath={.items[0].metadata.name}").Output()
+			if perr != nil || len(pod) == 0 {
+				return nil, fmt.Errorf("job pod 未找到: %s", jobID)
+			}
+			return exec.Command("kubectl", "exec", "-n", *k8sNamespace, string(pod),
+				"--", "cat", "/workspace/train_metrics.jsonl").Output()
+		}
+	}
 	// D1：launcher 支持 OTEL 时注入引擎上报端点（接口断言，不破坏 Launcher 契约）
 	if epSetter, ok := jobLauncher.(interface{ SetOTELEndpoint(string) }); ok && otelEndpoint != "" {
 		epSetter.SetOTELEndpoint(otelEndpoint)
@@ -613,9 +627,9 @@ func main() {
 
 	// F-T-05 训练指标采集（N4）：60s ticker 扫描运行中 train 任务的 metrics 文件
 	// → train.loss/<job> 等三序列 → 训练任务页曲线（60s 级刷新，PRD 验收）。
-	// docker 形态：经 docker exec cat 容器内 JSONL（launcher 注入
-	// PIME_TRAIN_METRICS_PATH=/workspace/train_metrics.jsonl）；k8s 形态/远端节点
-	// 采集列 GPU 窗口联测。
+	// docker 形态：docker exec cat 容器内 JSONL（launcher 注入
+	// PIME_TRAIN_METRICS_PATH=/workspace/train_metrics.jsonl）；
+	// k8s 形态：kubectl exec 进 job Pod 采集（GPU 窗口联测收口，12-19）。
 	go func() {
 		tk := time.NewTicker(60 * time.Second)
 		defer tk.Stop()
@@ -633,9 +647,17 @@ func main() {
 			}
 			rows.Close()
 			for _, id := range ids {
-				out, err := exec.Command("docker", "exec", "pime-job-"+id, "cat", "/workspace/train_metrics.jsonl").Output()
+				var out []byte
+				var err error
+				if k8sExecCat != nil {
+					// k8s 形态：kubectl exec 进 job Pod（容器 /workspace 由 launcher 写入）
+					out, err = k8sExecCat(id)
+				} else {
+					// docker 形态：docker exec cat 容器内 JSONL
+					out, err = exec.Command("docker", "exec", "pime-job-"+id, "cat", "/workspace/train_metrics.jsonl").Output()
+				}
 				if err != nil || len(out) == 0 {
-					continue // 容器不存在（k8s 形态/未启动）本轮跳过
+					continue // 容器/Pod 不存在或本轮无新数据
 				}
 				tmp := filepath.Join(os.TempDir(), "pime-train-metrics-"+id+".jsonl")
 				if werr := os.WriteFile(tmp, out, 0644); werr != nil {
