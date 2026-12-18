@@ -505,7 +505,7 @@ func main() {
 	if strings.EqualFold(*launcherKind, "k8s") {
 		k8sExecCat = func(jobID string) ([]byte, error) {
 			pod, perr := exec.Command("kubectl", "get", "pods", "-n", *k8sNamespace,
-				"-l", "job-name=pime-job-"+jobID, "-o", "jsonpath={.items[0].metadata.name}").Output()
+				"-l", "job-name=pime-"+jobID, "-o", "jsonpath={.items[0].metadata.name}").Output()
 			if perr != nil || len(pod) == 0 {
 				return nil, fmt.Errorf("job pod 未找到: %s", jobID)
 			}
@@ -513,7 +513,8 @@ func main() {
 				"--", "cat", "/workspace/train_metrics.jsonl").Output()
 		}
 		k8sJobDone = func(jobID string) (bool, bool) {
-			out, err := exec.Command("kubectl", "get", "job", "pime-job-"+jobID, "-n", *k8sNamespace,
+			// k8s Job 名 = pime-<jobID>（launcher plan.go k8sJobName；jobID 已带 job- 前缀）
+			out, err := exec.Command("kubectl", "get", "job", "pime-"+jobID, "-n", *k8sNamespace,
 				"-o", "jsonpath={.status.succeeded} {.spec.completions}").Output()
 			if err != nil || len(out) == 0 {
 				return false, false // Job 不存在（已清）——不误判
