@@ -35,6 +35,12 @@ type Target struct {
 	Model  string `json:"model"`  // 上游模型名（引擎 served-model-name）
 	Weight int    `json:"weight"` // 权重（0 = 不参与流量）
 	URL    string `json:"url"`    // 引擎实例地址
+	// Role P/D 分离角色（F-I-03，N5 提前落地）：""（默认池）/ "prefill" / "decode"。
+	// 空 Role 的 target 参与**所有**请求（向后兼容：存量路由零变化）；带 Role 的
+	// target 只被对应角色的请求选中——请求经 X-PIME-Role 头声明（"prefill"/"decode"）。
+	// 语义对齐 router.Instance.Role（智能路由器的 P/D 标记）；网关层 v1 是
+	// 确定性过滤（不做 prefix-cache/sticky——那是 router.Selector 的活）。
+	Role string `json:"role,omitempty"`
 }
 
 // Route 路由名 → 多版本 targets（C08 灰度的数据基础）。
@@ -239,6 +245,72 @@ func (g *Gateway) pickTarget(route string) (*Target, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.pickTargetLocked(route, true)
+}
+
+// pickTargetRole 角色感知选路（F-I-03）：wantRole 非空时先在 Role 匹配的 target
+// 中选；无匹配（该池为空）回落默认池（prefill/decode 池未就绪时服务连续性优先，
+// 对齐灰度回落语义）。wantRole 空 = 全池（Role 空 target 优先，带 Role 的跳过——
+// 普通 Chat 请求不应打到 prefill-only 实例）。
+func (g *Gateway) pickTargetRole(route, wantRole string) (*Target, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	targets, ok := g.cfg.Routes[route]
+	if !ok {
+		return nil, fmt.Errorf("路由 %q 不存在", route)
+	}
+	elig := func(t Target) bool {
+		if wantRole == "" {
+			return t.Role == "" // 默认请求只用默认池
+		}
+		return t.Role == wantRole || (t.Role == "" && !hasRoleTarget(targets))
+	}
+	filtered := make([]Target, 0, len(targets))
+	for _, t := range targets {
+		if elig(t) && t.Weight > 0 {
+			filtered = append(filtered, t)
+		}
+	}
+	if len(filtered) == 0 {
+		// 池空回落默认 target（无 Role 过滤）——服务连续性优先
+		if wantRole != "" {
+			return g.pickTargetLocked(route, false)
+		}
+		return nil, fmt.Errorf("路由 %q 无可用 target", route)
+	}
+	total := 0
+	for i := range filtered {
+		total += filtered[i].Weight
+	}
+	r := g.rng.Intn(total)
+	for i := range filtered {
+		r -= filtered[i].Weight
+		if r < 0 {
+			t := filtered[i]
+			return &t, nil
+		}
+	}
+	t := filtered[len(filtered)-1]
+	return &t, nil
+}
+
+// hasRoleTarget targets 中是否存在带 Role 的 target（决定默认 target 是否兜底角色请求）。
+func hasRoleTarget(targets []Target) bool {
+	for _, t := range targets {
+		if t.Role != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// pdRole F-I-03：请求的 P/D 角色（X-PIME-Role 头，"prefill"/"decode"；空=默认池）。
+// 语义对齐 router.Instance.Role；非法值按空处理（不拒请求——角色是优化不是契约）。
+func pdRole(r *http.Request) string {
+	role := strings.ToLower(strings.TrimSpace(r.Header.Get("X-PIME-Role")))
+	if role != "prefill" && role != "decode" {
+		return ""
+	}
+	return role
 }
 
 // pickTargetLocked 选路主体（须持 g.mu 调用）。
@@ -461,7 +533,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, fmt.Sprintf("模型 %q 不在项目 %q 的 allowlist 内（F-B-06 拒绝并审计）", req.Model, kc.Project))
 		return
 	}
-	target, err := g.pickTarget(routeName)
+	target, err := g.pickTargetRole(routeName, pdRole(r))
 	if err != nil {
 		writeErr(w, 404, err.Error())
 		return
