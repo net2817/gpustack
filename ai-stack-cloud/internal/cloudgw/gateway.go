@@ -423,6 +423,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Model  string `json:"model"`
 		Stream bool   `json:"stream"`
+		User   string `json:"user"` // F-I-04 会话回退标识（OpenAI 语义的 end-user；X-PIME-Session 头优先）
 	}
 	if json.Unmarshal(body, &req) != nil || req.Model == "" {
 		writeErr(w, 400, "请求体缺少 model（路由名）或不是合法 JSON")
@@ -477,19 +478,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-PIME-Trace-ID", traceID)
 	}
 
+	// F-I-04 会话标识：X-PIME-Session 头 > 请求体 user > 空（无会话语义）
+	sessionID := r.Header.Get("X-PIME-Session")
+	if sessionID == "" {
+		sessionID = req.User
+	}
 	rec := &recorder{w: w, g: g, target: target, route: req.Model, kc: kc, start: g.nowFn(), isStream: req.Stream,
-		traceID: traceID, sampled: sampled}
+		traceID: traceID, sampled: sampled, sessionID: sessionID}
 	proxy.ServeHTTP(rec, r)
 	rec.finish()
 }
 
 // recorder 响应记录：透传 + 抓 usage（非流式 body / SSE 末块）+ 响应 model 改写回路由名 + TTFT/trace。
 type recorder struct {
-	w        http.ResponseWriter
-	g        *Gateway
-	target   *Target
-	route    string
-	kc       *KeyConfig
+	w         http.ResponseWriter
+	g         *Gateway
+	target    *Target
+	route     string
+	kc        *KeyConfig
+	sessionID string // F-I-04 会话标识（空=无）
 	start    time.Time
 	isStream bool
 	status   int
@@ -630,7 +637,7 @@ func (rc *recorder) finish() {
 			Status: rc.status, Stream: rc.isStream,
 			TTFTMs: ttftMs, PrefillMs: ttftMs, DecodeMs: decodeMs, TotalMs: totalMs,
 			PromptTok: prompt, CompTok: completion, CachedTok: cached, Estimated: estimated,
-			ErrCode: errCode,
+			ErrCode: errCode, SessionID: rc.sessionID,
 		})
 	}
 	if rc.g.meter == nil {

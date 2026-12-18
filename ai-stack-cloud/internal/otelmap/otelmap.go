@@ -108,6 +108,11 @@ func attrsOf(s trace.Span) []Attribute {
 		{Key: "prime.route", Value: anyValue{StringValue: str(s.Route)}},          // 业务路由名（非 gen_ai 语义，保留私有）
 		{Key: "prime.usage.estimated", Value: anyValue{BoolValue: b(s.Estimated)}}, // 估算口径标注
 	}
+	// F-I-04 会话标识进 OTLP 语义面（semconv-genai conversation.id；消费侧可按会话聚合）
+	if s.SessionID != "" {
+		attrs = append(attrs, Attribute{Key: "gen_ai.conversation.id", Value: anyValue{StringValue: str(s.SessionID)}})
+		attrs = append(attrs, Attribute{Key: "prime.session.turn", Value: anyValue{IntValue: i64(s.Turn)}})
+	}
 	// F-I-01 KV/prefix 命中率进指标面（semconv-genai usage 维度；引擎侧 engine_kv_hit
 	// 有值时优先——它包含引擎级前缀命中语义，cached/prompt 比值是网关侧可算下限）。
 	if s.PromptTok > 0 {

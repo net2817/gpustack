@@ -33,6 +33,8 @@ type Span struct {
 	Model     string  `json:"model"`      // 上游 served-model-name
 	KeyID     string  `json:"key_id"`     // API Key 名
 	Project   string  `json:"project"`    // 归属项目
+	SessionID string  `json:"session_id,omitempty"` // F-I-04 会话标识（X-PIME-Session 头 / 请求体 user；空=无会话语义）
+	Turn      int64   `json:"turn,omitempty"`       // 会话内轮次（同 session 第 N 个请求，Store 落库时计数）
 	Status    int     `json:"status"`     // HTTP 状态
 	Stream    bool    `json:"stream"`     // 是否流式
 	TTFTMs    float64 `json:"ttft_ms"`    // 首 token 延迟（流式=首 chunk 到达；非流式≈总延迟近似）
@@ -105,11 +107,24 @@ func NewStore(db *sql.DB, sampleRate float64) (*Store, error) {
 		completion_tokens INTEGER NOT NULL DEFAULT 0,
 		cached_tokens INTEGER NOT NULL DEFAULT 0,
 		estimated INTEGER NOT NULL DEFAULT 0,
-		err_code TEXT NOT NULL DEFAULT ''
+		err_code TEXT NOT NULL DEFAULT '',
+		session_id TEXT NOT NULL DEFAULT '',
+		turn INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_traces_route_ts ON request_traces(route, ts);
 	CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON request_traces(model, ts);`); err != nil {
 		return nil, err
+	}
+	// 旧库迁移（幂等）：F-I-04 会话层级两列 + 会话索引
+	for _, ddl := range []string{
+		`ALTER TABLE request_traces ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE request_traces ADD COLUMN turn INTEGER NOT NULL DEFAULT 0`,
+		`CREATE INDEX IF NOT EXISTS idx_traces_session_ts ON request_traces(session_id, ts)`,
+	} {
+		if _, err := db.Exec(ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") &&
+			!strings.Contains(err.Error(), "already exists") {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -158,12 +173,13 @@ func (s *Store) Flush() error {
 	}
 	stmt, err := tx.Prepare(`INSERT INTO request_traces
 		(trace_id,ts,route,model,key_id,project,status,stream,ttft_ms,prefill_ms,decode_ms,total_ms,
-		 prompt_tokens,completion_tokens,cached_tokens,estimated,err_code)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		 prompt_tokens,completion_tokens,cached_tokens,estimated,err_code,session_id,turn)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
 	}
+	flushTurn := map[string]int64{} // F-I-04：同批同 session 的轮次互见
 	for _, sp := range batch {
 		streamInt := 0
 		if sp.Stream {
@@ -173,9 +189,19 @@ func (s *Store) Flush() error {
 		if sp.Estimated {
 			estInt = 1
 		}
+		turn := sp.Turn
+		if sp.SessionID != "" && turn == 0 {
+			// 轮次计数：同 session 已有 span 数 +1（批内互见：flushCounters 缓存本批已计值）
+			_ = s.db.QueryRow(`SELECT COUNT(*) FROM request_traces WHERE session_id=?`, sp.SessionID).Scan(&turn)
+			if cached, ok := flushTurn[sp.SessionID]; ok && cached >= turn {
+				turn = cached
+			}
+			turn++
+			flushTurn[sp.SessionID] = turn
+		}
 		if _, err := stmt.Exec(sp.TraceID, sp.TS, sp.Route, sp.Model, sp.KeyID, sp.Project,
 			sp.Status, streamInt, sp.TTFTMs, sp.PrefillMs, sp.DecodeMs, sp.TotalMs,
-			sp.PromptTok, sp.CompTok, sp.CachedTok, estInt, sp.ErrCode); err != nil {
+			sp.PromptTok, sp.CompTok, sp.CachedTok, estInt, sp.ErrCode, sp.SessionID, turn); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -213,6 +239,9 @@ func (s *Store) List(route, model string, from time.Time, limit int) ([]Span, er
 		ttft_ms,prefill_ms,decode_ms,total_ms,prompt_tokens,completion_tokens,cached_tokens,estimated,err_code
 		FROM request_traces WHERE `+strings.Join(where, " AND ")+` ORDER BY ts DESC LIMIT ?`,
 		append(args, limit)...)
+	if err != nil {
+		return nil, err
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +361,20 @@ func scanSpan(scan func(dest ...any) error) (*Span, error) {
 	return &sp, nil
 }
 
+// scanSpanWithSession 会话层级查询用（多两列）。
+func scanSpanWithSession(scan func(dest ...any) error) (*Span, error) {
+	var sp Span
+	var streamInt, estInt int
+	if err := scan(&sp.TraceID, &sp.TS, &sp.Route, &sp.Model, &sp.KeyID, &sp.Project,
+		&sp.Status, &streamInt, &sp.TTFTMs, &sp.PrefillMs, &sp.DecodeMs, &sp.TotalMs,
+		&sp.PromptTok, &sp.CompTok, &sp.CachedTok, &estInt, &sp.ErrCode, &sp.SessionID, &sp.Turn); err != nil {
+		return nil, err
+	}
+	sp.Stream = streamInt == 1
+	sp.Estimated = estInt == 1
+	return &sp, nil
+}
+
 func min(a, b int) int {
 	if a < b {
 		return a
@@ -347,3 +390,70 @@ func (sp Span) MarshalJSON() ([]byte, error) {
 
 var _ Sink = (*Store)(nil)
 var _ = fmt.Sprintf
+
+// SessionSummary 会话聚合视图（F-OB-05）：一屏可见全部轮次与成本面。
+type SessionSummary struct {
+	SessionID    string  `json:"session_id"`
+	Turns        int64   `json:"turns"`         // 轮次数（span 数）
+	FirstTS      string  `json:"first_ts"`
+	LastTS       string  `json:"last_ts"`
+	PromptTok    int64   `json:"prompt_tokens"`
+	CompTok      int64   `json:"completion_tokens"`
+	CachedTok    int64   `json:"cached_tokens"`
+	Errors       int64   `json:"errors"`
+	AvgTotalMs   float64 `json:"avg_total_ms"`
+	MaxTotalMs   float64 `json:"max_total_ms"`
+	Models       string  `json:"models"` // 涉及的 model（逗号分隔，去重）
+}
+
+// ListSessions 会话列表（按最近活跃排序；session_id 非空的 span 聚合）。
+func (s *Store) ListSessions(limit int) ([]SessionSummary, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT session_id, COUNT(*), MIN(ts), MAX(ts),
+		SUM(prompt_tokens), SUM(completion_tokens), SUM(cached_tokens),
+		SUM(CASE WHEN err_code!='' THEN 1 ELSE 0 END),
+		AVG(total_ms), MAX(total_ms),
+		GROUP_CONCAT(DISTINCT model)
+		FROM request_traces WHERE session_id != '' GROUP BY session_id
+		ORDER BY MAX(ts) DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionSummary
+	for rows.Next() {
+		var v SessionSummary
+		if err := rows.Scan(&v.SessionID, &v.Turns, &v.FirstTS, &v.LastTS,
+			&v.PromptTok, &v.CompTok, &v.CachedTok, &v.Errors,
+			&v.AvgTotalMs, &v.MaxTotalMs, &v.Models); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// SessionTurns 单会话全部轮次（turn 升序；F-OB-05 会话详情页数据源）。
+func (s *Store) SessionTurns(sessionID string, limit int) ([]Span, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`SELECT trace_id,ts,route,model,key_id,project,status,stream,
+		ttft_ms,prefill_ms,decode_ms,total_ms,prompt_tokens,completion_tokens,cached_tokens,estimated,err_code,session_id,turn
+		FROM request_traces WHERE session_id=? ORDER BY turn ASC LIMIT ?`, sessionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Span
+	for rows.Next() {
+		sp, err := scanSpanWithSession(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *sp)
+	}
+	return out, rows.Err()
+}

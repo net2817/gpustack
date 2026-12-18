@@ -611,6 +611,39 @@ func main() {
 		}
 		_, _ = w.Write(body)
 	})
+	// F-OB-05 会话级视图（F-I-04 会话层级的数据消费面）：列表 + 单会话轮次明细
+	mux.HandleFunc("/api/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if traceStore == nil {
+			_, _ = w.Write([]byte(`{"enabled":false,"reason":"trace 未启动"}`))
+			return
+		}
+		if id := strings.TrimPrefix(r.URL.Path, "/api/v1/sessions/"); id != "" && id != "/api/v1/sessions" {
+			turns, err := traceStore.SessionTurns(id, 200)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			if turns == nil {
+				turns = []trace.Span{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"session_id": id, "turns": turns})
+			return
+		}
+		limit := 50
+		if lv := r.URL.Query().Get("limit"); lv != "" {
+			fmt.Sscanf(lv, "%d", &limit)
+		}
+		sessions, err := traceStore.ListSessions(limit)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if sessions == nil {
+			sessions = []trace.SessionSummary{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": sessions})
+	})
 	mux.Handle("/", consoleH)
 
 	// 失联扫描（每 15s 一次；60s 失联阈值由 Registry 控制）
