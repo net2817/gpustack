@@ -19,6 +19,7 @@ package launcher
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -74,8 +75,10 @@ func (k *K8sLauncher) Start(jobID string, spec *jobs.Spec, assignedNodes []strin
 		return nil, "", err
 	}
 	cmd := fmt.Sprintf("kubectl -n %s apply -f - <<'PIME_EOF'\n%s\nPIME_EOF", k.Namespace, manifest)
-	if _, err := k.Runner.Run("", cmd); err != nil {
-		return nil, "", fmt.Errorf("kubectl apply 失败: %w", err)
+	if out, err := k.Runner.Run("", cmd); err != nil {
+		// 失败时把 manifest 落盘（诊断用；/tmp 清理策略自然过期）
+		_ = os.WriteFile(fmt.Sprintf("/tmp/pime-manifest-%s.yaml", jobID), []byte(manifest), 0644)
+		return nil, "", fmt.Errorf("kubectl apply 失败: %w（输出: %s）", err, out)
 	}
 	handles := make([]string, spec.Nodes)
 	for rank := range handles {
@@ -204,7 +207,7 @@ spec:
 		if key == "PIME_NODE_RANK" || key == "PIME_NODE_RANK_ADDR" {
 			continue // 动态注入
 		}
-		fmt.Fprintf(&b, "        - name: %s\n          value: %s\n", key, yamlScalar(env[key]))
+		fmt.Fprintf(&b, "        - name: %s\n          value: %q\n", key, env[key])
 	}
 	fmt.Fprintf(&b, `        - name: PIME_NODE_RANK
           valueFrom:
@@ -215,15 +218,18 @@ spec:
 	// Indexed Job 的 index 即 rank，脚本内可用 $PIME_NODE_RANK 自行拼
 	// <job>-$PIME_NODE_RANK.<svc>；此处注入变量而非死值
 	fmt.Fprintf(&b, `        - name: PIME_SVC_DNS
-          value: %s
+          value: %q
 `, svc)
 
-	// 资源与挂载
-	fmt.Fprintf(&b, `        resources:
+	// 资源与挂载（F-T-05 联测：GPUs=0 = 纯 CPU 任务，省略 GPU limits——
+	// k8s 对 nvidia.com/gpu: 0 直接拒绝）
+	if spec.GPUs > 0 {
+		fmt.Fprintf(&b, `        resources:
           limits:
             nvidia.com/gpu: %d
-        volumeMounts:
 `, spec.GPUs)
+	}
+	fmt.Fprintf(&b, "        volumeMounts:\n")
 	if spec.Dataset != "" {
 		fmt.Fprintf(&b, "        - name: dataset\n          mountPath: %s\n", DatasetMountPath)
 	}

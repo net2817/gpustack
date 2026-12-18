@@ -48,6 +48,7 @@ type KeyConfig struct {
 	Key               string `json:"key"`
 	Name              string `json:"name"`
 	Project           string `json:"project"`             // 计量归属项目（C10）
+	Org               string `json:"org,omitempty"`       // 归因组织（orgusage 快照链源头；''=无组织归因）
 	RPMLimit          int    `json:"rpm_limit"`           // 每分钟请求上限（0 = 不限）
 	TPMLimit          int64  `json:"tpm_limit"`           // 每分钟 token 上限（0 = 不限）
 	Concurrency       int    `json:"concurrency"`         // 每 Key 并发请求上限（0 = 不限）
@@ -345,9 +346,9 @@ func (g *Gateway) authKey(r *http.Request) (*KeyConfig, string) {
 
 // QoSContract 租户 QoS 契约（F-B-01）。
 type QoSContract struct {
-	PriorityTier int `json:"priority_tier"`              // 1=高 2=中 3=低（默认；值越低优先级越高）
-	Burst        int `json:"burst,omitempty"`            // 高层饱和时可超并发上限的保留槽数（0=不超）
-	QueueBound   int `json:"queue_bound,omitempty"`      // 排队上界（v1 声明性；admission queue P2 接线）
+	PriorityTier int `json:"priority_tier"`         // 1=高 2=中 3=低（默认；值越低优先级越高）
+	Burst        int `json:"burst,omitempty"`       // 高层饱和时可超并发上限的保留槽数（0=不超）
+	QueueBound   int `json:"queue_bound,omitempty"` // 排队上界（v1 声明性；admission queue P2 接线）
 }
 
 // qosBurstCap 单 Key 有效并发硬顶 = Concurrency + Burst（仅高层生效）。
@@ -497,12 +498,12 @@ type recorder struct {
 	route     string
 	kc        *KeyConfig
 	sessionID string // F-I-04 会话标识（空=无）
-	start    time.Time
-	isStream bool
-	status   int
-	buf      []byte // 1MiB 内缓存（抓 usage / 改写 model）
-	pending  []byte // rewriteModel 跨块挂起
-	flushed  bool
+	start     time.Time
+	isStream  bool
+	status    int
+	buf       []byte // 1MiB 内缓存（抓 usage / 改写 model）
+	pending   []byte // rewriteModel 跨块挂起
+	flushed   bool
 	// N-5 请求级追踪
 	traceID   string
 	sampled   bool
@@ -637,7 +638,7 @@ func (rc *recorder) finish() {
 			Status: rc.status, Stream: rc.isStream,
 			TTFTMs: ttftMs, PrefillMs: ttftMs, DecodeMs: decodeMs, TotalMs: totalMs,
 			PromptTok: prompt, CompTok: completion, CachedTok: cached, Estimated: estimated,
-			ErrCode: errCode, SessionID: rc.sessionID,
+			ErrCode: errCode, SessionID: rc.sessionID, Org: rc.kc.Org,
 		})
 	}
 	if rc.g.meter == nil {

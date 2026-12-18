@@ -252,8 +252,8 @@ func TestAllowlist_AdapterAndBaseRoute(t *testing.T) {
 	}))
 	defer up.Close()
 	g, err := New(&Config{
-		Keys:   []KeyConfig{{Key: "k1", Name: "HIS", Project: "p", ModelAllowlist: []string{"med-lora-adapter"}}},
-		Routes: map[string][]Target{"med-base": {{Model: "med-v1", Weight: 100, URL: up.URL}}},
+		Keys:     []KeyConfig{{Key: "k1", Name: "HIS", Project: "p", ModelAllowlist: []string{"med-lora-adapter"}}},
+		Routes:   map[string][]Target{"med-base": {{Model: "med-v1", Weight: 100, URL: up.URL}}},
 		Adapters: map[string]string{"med-lora-adapter": "med-base"},
 	}, &captureMeter{})
 	if err != nil {

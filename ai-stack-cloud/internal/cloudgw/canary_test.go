@@ -20,8 +20,8 @@ func newCanaryGw(t *testing.T) *Gateway {
 	g, err := New(&Config{
 		Keys: []KeyConfig{{Key: "k", Name: "n", Project: "p"}},
 		Routes: map[string][]Target{
-			"r":           {{Model: "baseline", Weight: 100, URL: "http://base:1"}},
-			"canary-dep":  {{Model: "canary-dep", Weight: 100, URL: "http://canary:1"}},
+			"r":          {{Model: "baseline", Weight: 100, URL: "http://base:1"}},
+			"canary-dep": {{Model: "canary-dep", Weight: 100, URL: "http://canary:1"}},
 		},
 	}, nil)
 	if err != nil {

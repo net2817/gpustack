@@ -50,6 +50,15 @@ type Deps struct {
 	UserAuth        func(username, password string) (subject, display, role string, err error)
 	ListOrgs        func() (any, error)
 	CreateOrg       func(raw []byte) (any, error)
+	// orgusage（orgusage 包：组织成员/组/用量日聚合，参考 GPUStack 官方 model_usages 语义）
+	ListOrgMembers  func(org string) (any, error)
+	AddOrgMember    func(org string, raw []byte) (any, error)
+	RemoveOrgMember func(org, username string) error
+	ListGroups      func(org string) (any, error)
+	AddGroup        func(raw []byte) (any, error)
+	DeleteGroup     func(name string) error
+	UsageReport     func(query string) (any, error)
+	UsageRebuild    func() (any, error)
 	UpdateOrg       func(name string, maxGpus, maxJobs int) error
 	DeleteOrg       func(name string) error
 
@@ -497,6 +506,32 @@ func (c *Console) handleGet(w http.ResponseWriter, r *http.Request, key string) 
 		}
 		v, err := c.deps.ListOrgs()
 		c.ok(w, key, "orgs.list", v, err)
+	case path == "usage/report":
+		// orgusage 日聚合查询（?group_by=date|user|api_key|route|model|organization&from&to&org&key&scope）
+		if c.deps.UsageReport == nil {
+			errMsg(w, 501, "用量聚合未启用（server 未注入 orgusage）")
+			return
+		}
+		v, err := c.deps.UsageReport(r.URL.RawQuery)
+		c.ok(w, key, "usage.report", v, err)
+	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/members"):
+		// GET 组织成员列表
+		if c.deps.ListOrgMembers == nil {
+			errMsg(w, 501, "组织成员未启用（server 未注入 orgusage）")
+			return
+		}
+		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/members")
+		v, err := c.deps.ListOrgMembers(org)
+		c.ok(w, key, "orgs.members.list", v, err)
+	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/groups"):
+		// GET 组织用户组列表
+		if c.deps.ListGroups == nil {
+			errMsg(w, 501, "用户组未启用（server 未注入 orgusage）")
+			return
+		}
+		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/groups")
+		v, err := c.deps.ListGroups(org)
+		c.ok(w, key, "orgs.groups.list", v, err)
 	case path == "evals":
 		if c.deps.ListEvals == nil {
 			errMsg(w, 501, "评测未启用（server 未注入 evals）")
@@ -721,6 +756,14 @@ func (c *Console) handleMutate(w http.ResponseWriter, r *http.Request, key strin
 		c.mutJSON(w, r, key, "users.create", userAuditDetail(body), v, err)
 	case strings.HasPrefix(path, "users/"):
 		c.handleUserAction(w, r, key, strings.TrimPrefix(path, "users/"))
+	case path == "usage/rebuild":
+		// 从 request_traces 全量重建日聚合（管理面维护操作，审计留痕）
+		if c.deps.UsageRebuild == nil {
+			errMsg(w, 501, "用量聚合未启用（server 未注入 orgusage）")
+			return
+		}
+		v, err := c.deps.UsageRebuild()
+		c.mutJSON(w, r, key, "usage.rebuild", "rebuild model_usage_daily", v, err)
 	case path == "orgs":
 		if c.deps.CreateOrg == nil {
 			errMsg(w, 501, "组织管理未启用（server 未注入 orgs）")
@@ -729,6 +772,48 @@ func (c *Console) handleMutate(w http.ResponseWriter, r *http.Request, key strin
 		body := readAll(r)
 		v, err := c.deps.CreateOrg(body)
 		c.mutJSON(w, r, key, "orgs.create", string(body), v, err)
+	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/members"):
+		// POST 加成员 / DELETE 移除（orgs/<org>/members）
+		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/members")
+		if r.Method == http.MethodDelete {
+			if c.deps.RemoveOrgMember == nil {
+				errMsg(w, 501, "组织成员未启用（server 未注入 orgusage）")
+				return
+			}
+			var body struct {
+				Username string `json:"username"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Username == "" {
+				errMsg(w, 400, "body 应为 {username}")
+				return
+			}
+			err := c.deps.RemoveOrgMember(org, body.Username)
+			c.mut(w, r, key, "orgs.members.remove", "org="+org+" user="+body.Username, err)
+			return
+		}
+		if c.deps.AddOrgMember == nil {
+			errMsg(w, 501, "组织成员未启用（server 未注入 orgusage）")
+			return
+		}
+		body := readAll(r)
+		v, err := c.deps.AddOrgMember(org, body)
+		c.mutJSON(w, r, key, "orgs.members.add", "org="+org+" "+string(body), v, err)
+	case strings.HasPrefix(path, "groups") && !strings.Contains(path, "/"):
+		if c.deps.AddGroup == nil {
+			errMsg(w, 501, "用户组未启用（server 未注入 orgusage）")
+			return
+		}
+		body := readAll(r)
+		v, err := c.deps.AddGroup(body)
+		c.mutJSON(w, r, key, "groups.create", string(body), v, err)
+	case strings.HasPrefix(path, "groups/"):
+		name := strings.TrimPrefix(path, "groups/")
+		if c.deps.DeleteGroup == nil {
+			errMsg(w, 501, "用户组未启用（server 未注入 orgusage）")
+			return
+		}
+		err := c.deps.DeleteGroup(name)
+		c.mut(w, r, key, "groups.delete", name, err)
 	case strings.HasPrefix(path, "orgs/"):
 		name := strings.TrimPrefix(path, "orgs/")
 		if name == "" || strings.Contains(name, "/") {

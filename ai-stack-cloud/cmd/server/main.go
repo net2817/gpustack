@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,8 +34,8 @@ import (
 	"ai-stack-cloud/internal/certs"
 	"ai-stack-cloud/internal/cloudgw"
 	"ai-stack-cloud/internal/console"
-	"ai-stack-cloud/internal/deployment"
 	"ai-stack-cloud/internal/datasets"
+	"ai-stack-cloud/internal/deployment"
 	"ai-stack-cloud/internal/drift"
 	"ai-stack-cloud/internal/engineadapter"
 	"ai-stack-cloud/internal/engines"
@@ -49,6 +50,7 @@ import (
 	"ai-stack-cloud/internal/monitor"
 	"ai-stack-cloud/internal/node"
 	"ai-stack-cloud/internal/notify"
+	"ai-stack-cloud/internal/orgusage"
 	"ai-stack-cloud/internal/otelmap"
 	"ai-stack-cloud/internal/queue"
 	"ai-stack-cloud/internal/rbac"
@@ -496,6 +498,12 @@ func main() {
 	if epSetter, ok := jobLauncher.(interface{ SetOTELEndpoint(string) }); ok && otelEndpoint != "" {
 		epSetter.SetOTELEndpoint(otelEndpoint)
 	}
+	// ---------- orgusage（企业级用量日聚合 + 组织成员/组；参考 GPUStack 官方 model_usages 语义）----------
+	orgUsageStore, err := orgusage.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("orgusage 存储初始化: %v", err)
+	}
+
 	// ---------- Deployment 对象（模型 × 副本 × 后端参数；与模型解耦）----------
 	depStore, err := deployment.NewStore(st.DB)
 	if err != nil {
@@ -641,7 +649,7 @@ func main() {
 			}
 		}
 	}()
-	consoleH, err := buildConsole(st.DB, reg, q, repo, adminKeyList, cat, loraReg, jobLauncher, authProvider, *authMode, releaseOrch, gwHotRef, roleBindings, groupsFn, usersStore, evalStore, evalRunner, evCfg, billingStore, depCtrl, gwStore)
+	consoleH, err := buildConsole(st.DB, reg, q, repo, adminKeyList, cat, loraReg, jobLauncher, authProvider, *authMode, releaseOrch, gwHotRef, roleBindings, groupsFn, usersStore, evalStore, evalRunner, evCfg, billingStore, depCtrl, gwStore, orgUsageStore)
 	if err != nil {
 		log.Fatalf("控制台初始化: %v", err)
 	}
@@ -1332,7 +1340,7 @@ func envOr(key, def string) string {
 	return def
 }
 
-func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl.Repo, keys []string, cat *catalog.Catalog, loraReg *lora.Registry, launch jobs.Launcher, authProvider func(user, secret string) (string, string, error), authMode string, relOrch *release.Orchestrator, gwHotRef *struct{ gw *cloudgw.Gateway }, roleBindings *rbac.RoleBindings, groupsFn func(subject string) []string, us *users.Store, evStore *evals.Store, evRunner *evals.Runner, evalCfg evals.Config, bs *billing.Store, depCtrl *deployment.Controller, gwAdmin *gwAdminStore) (http.Handler, error) {
+func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl.Repo, keys []string, cat *catalog.Catalog, loraReg *lora.Registry, launch jobs.Launcher, authProvider func(user, secret string) (string, string, error), authMode string, relOrch *release.Orchestrator, gwHotRef *struct{ gw *cloudgw.Gateway }, roleBindings *rbac.RoleBindings, groupsFn func(subject string) []string, us *users.Store, evStore *evals.Store, evRunner *evals.Runner, evalCfg evals.Config, bs *billing.Store, depCtrl *deployment.Controller, gwAdmin *gwAdminStore, orgUsageStore *orgusage.Store) (http.Handler, error) {
 	mgr := jobs.NewManager(db, q, launch)
 	// 真实节点分配：从在线节点取 Hostname（DockerLauncher 经 DOCKER_HOST=ssh://<host> 远程拉起）
 	mgr.AssignNodes = func(n int, spec *jobs.Spec) []string {
@@ -1593,6 +1601,54 @@ func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl
 			return depCtrl.Store.Get(name)
 		},
 		RestartDeployment: func(name string) (any, error) { return depCtrl.RestartDeployment(name) },
+		// orgusage：组织成员/组/用量聚合（参考 GPUStack 官方 model_usages + usage 查询语义）
+		ListOrgMembers: func(org string) (any, error) { return orgUsageStore.ListOrgMembers(org) },
+		AddOrgMember: func(org string, raw []byte) (any, error) {
+			var body struct{ Username, Role string }
+			if err := json.Unmarshal(raw, &body); err != nil || body.Username == "" {
+				return nil, fmt.Errorf("body 应为 {username, role?}")
+			}
+			if err := orgUsageStore.AddOrgMember(org, body.Username, body.Role); err != nil {
+				return nil, err
+			}
+			return orgUsageStore.ListOrgMembers(org)
+		},
+		RemoveOrgMember: func(org, username string) error { return orgUsageStore.RemoveOrgMember(org, username) },
+		ListGroups:      func(org string) (any, error) { return orgUsageStore.ListGroups(org) },
+		AddGroup: func(raw []byte) (any, error) {
+			var body struct{ Name, Org, Description string }
+			if err := json.Unmarshal(raw, &body); err != nil || body.Name == "" {
+				return nil, fmt.Errorf("body 应为 {name, org?, description?}")
+			}
+			if err := orgUsageStore.AddGroup(body.Name, body.Org, body.Description); err != nil {
+				return nil, err
+			}
+			return orgUsageStore.ListGroups(body.Org)
+		},
+		DeleteGroup: func(name string) error { return orgUsageStore.DeleteGroup(name) },
+		UsageReport: func(query string) (any, error) {
+			qv, err := url.ParseQuery(query)
+			if err != nil {
+				return nil, err
+			}
+			return orgUsageStore.Query(orgusage.QueryParams{
+				From:    qv.Get("from"),
+				To:      qv.Get("to"),
+				Org:     qv.Get("org"),
+				User:    qv.Get("user"),
+				Key:     qv.Get("key"),
+				GroupBy: qv.Get("group_by"),
+				Scope:   qv.Get("scope"),
+				Limit:   atoiDefault(qv.Get("limit"), 200),
+			})
+		},
+		UsageRebuild: func() (any, error) {
+			n, err := orgUsageStore.Rebuild()
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"rebuilt_rows": n}, nil
+		},
 		// F-D1-05 零停机滚动升级
 		RollingStart: func(name, newVersion string) (any, error) {
 			if err := depCtrl.RollingStart(name, newVersion); err != nil {

@@ -27,19 +27,20 @@ import (
 
 // Span 单请求追踪记录。
 type Span struct {
-	TraceID   string  `json:"trace_id"`   // 贯穿网关→上游
-	TS        string  `json:"ts"`         // 开始时间 UTC
-	Route     string  `json:"route"`      // 路由名（业务视角）
-	Model     string  `json:"model"`      // 上游 served-model-name
-	KeyID     string  `json:"key_id"`     // API Key 名
-	Project   string  `json:"project"`    // 归属项目
+	TraceID   string  `json:"trace_id"`             // 贯穿网关→上游
+	TS        string  `json:"ts"`                   // 开始时间 UTC
+	Route     string  `json:"route"`                // 路由名（业务视角）
+	Model     string  `json:"model"`                // 上游 served-model-name
+	KeyID     string  `json:"key_id"`               // API Key 名
+	Project   string  `json:"project"`              // 归属项目
 	SessionID string  `json:"session_id,omitempty"` // F-I-04 会话标识（X-PIME-Session 头 / 请求体 user；空=无会话语义）
+	Org       string  `json:"org,omitempty"`        // 归因组织（gateway_keys.org 快照；'' = 无组织归因）
 	Turn      int64   `json:"turn,omitempty"`       // 会话内轮次（同 session 第 N 个请求，Store 落库时计数）
-	Status    int     `json:"status"`     // HTTP 状态
-	Stream    bool    `json:"stream"`     // 是否流式
-	TTFTMs    float64 `json:"ttft_ms"`    // 首 token 延迟（流式=首 chunk 到达；非流式≈总延迟近似）
-	PrefillMs float64 `json:"prefill_ms"` // ≈ TTFTMs（首 token 前的阶段）
-	DecodeMs  float64 `json:"decode_ms"`  // 完成 - TTFT（流式才有意义；非流式 0）
+	Status    int     `json:"status"`               // HTTP 状态
+	Stream    bool    `json:"stream"`               // 是否流式
+	TTFTMs    float64 `json:"ttft_ms"`              // 首 token 延迟（流式=首 chunk 到达；非流式≈总延迟近似）
+	PrefillMs float64 `json:"prefill_ms"`           // ≈ TTFTMs（首 token 前的阶段）
+	DecodeMs  float64 `json:"decode_ms"`            // 完成 - TTFT（流式才有意义；非流式 0）
 	TotalMs   float64 `json:"total_ms"`
 	PromptTok int64   `json:"prompt_tokens"`
 	CompTok   int64   `json:"completion_tokens"`
@@ -109,7 +110,8 @@ func NewStore(db *sql.DB, sampleRate float64) (*Store, error) {
 		estimated INTEGER NOT NULL DEFAULT 0,
 		err_code TEXT NOT NULL DEFAULT '',
 		session_id TEXT NOT NULL DEFAULT '',
-		turn INTEGER NOT NULL DEFAULT 0
+		turn INTEGER NOT NULL DEFAULT 0,
+		org TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_traces_route_ts ON request_traces(route, ts);
 	CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON request_traces(model, ts);`); err != nil {
@@ -119,6 +121,7 @@ func NewStore(db *sql.DB, sampleRate float64) (*Store, error) {
 	for _, ddl := range []string{
 		`ALTER TABLE request_traces ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE request_traces ADD COLUMN turn INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE request_traces ADD COLUMN org TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_traces_session_ts ON request_traces(session_id, ts)`,
 	} {
 		if _, err := db.Exec(ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") &&
@@ -173,8 +176,8 @@ func (s *Store) Flush() error {
 	}
 	stmt, err := tx.Prepare(`INSERT INTO request_traces
 		(trace_id,ts,route,model,key_id,project,status,stream,ttft_ms,prefill_ms,decode_ms,total_ms,
-		 prompt_tokens,completion_tokens,cached_tokens,estimated,err_code,session_id,turn)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		 prompt_tokens,completion_tokens,cached_tokens,estimated,err_code,session_id,turn,org)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -201,7 +204,7 @@ func (s *Store) Flush() error {
 		}
 		if _, err := stmt.Exec(sp.TraceID, sp.TS, sp.Route, sp.Model, sp.KeyID, sp.Project,
 			sp.Status, streamInt, sp.TTFTMs, sp.PrefillMs, sp.DecodeMs, sp.TotalMs,
-			sp.PromptTok, sp.CompTok, sp.CachedTok, estInt, sp.ErrCode, sp.SessionID, turn); err != nil {
+			sp.PromptTok, sp.CompTok, sp.CachedTok, estInt, sp.ErrCode, sp.SessionID, turn, sp.Org); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
@@ -393,17 +396,17 @@ var _ = fmt.Sprintf
 
 // SessionSummary 会话聚合视图（F-OB-05）：一屏可见全部轮次与成本面。
 type SessionSummary struct {
-	SessionID    string  `json:"session_id"`
-	Turns        int64   `json:"turns"`         // 轮次数（span 数）
-	FirstTS      string  `json:"first_ts"`
-	LastTS       string  `json:"last_ts"`
-	PromptTok    int64   `json:"prompt_tokens"`
-	CompTok      int64   `json:"completion_tokens"`
-	CachedTok    int64   `json:"cached_tokens"`
-	Errors       int64   `json:"errors"`
-	AvgTotalMs   float64 `json:"avg_total_ms"`
-	MaxTotalMs   float64 `json:"max_total_ms"`
-	Models       string  `json:"models"` // 涉及的 model（逗号分隔，去重）
+	SessionID  string  `json:"session_id"`
+	Turns      int64   `json:"turns"` // 轮次数（span 数）
+	FirstTS    string  `json:"first_ts"`
+	LastTS     string  `json:"last_ts"`
+	PromptTok  int64   `json:"prompt_tokens"`
+	CompTok    int64   `json:"completion_tokens"`
+	CachedTok  int64   `json:"cached_tokens"`
+	Errors     int64   `json:"errors"`
+	AvgTotalMs float64 `json:"avg_total_ms"`
+	MaxTotalMs float64 `json:"max_total_ms"`
+	Models     string  `json:"models"` // 涉及的 model（逗号分隔，去重）
 }
 
 // ListSessions 会话列表（按最近活跃排序；session_id 非空的 span 聚合）。

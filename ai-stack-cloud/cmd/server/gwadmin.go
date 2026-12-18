@@ -45,6 +45,14 @@ CREATE TABLE IF NOT EXISTS gateway_adapters (
 );`); err != nil {
 		return nil, err
 	}
+	// 旧库升级：gateway_keys 缺 org 列则补（orgusage 归因快照链源头）
+	var colOrg string
+	_ = db.QueryRow(`SELECT name FROM pragma_table_info('gateway_keys') WHERE name='org'`).Scan(&colOrg)
+	if colOrg == "" {
+		if _, err := db.Exec(`ALTER TABLE gateway_keys ADD COLUMN org TEXT NOT NULL DEFAULT ''`); err != nil {
+			return nil, err
+		}
+	}
 	// 旧库升级：gateway_keys 缺 model_allowlist 列则补（F-B-06 项目级 allowlist）
 	var col string
 	_ = db.QueryRow(`SELECT name FROM pragma_table_info('gateway_keys') WHERE name='model_allowlist'`).Scan(&col)
@@ -71,12 +79,12 @@ func maskKey(k string) string {
 
 func (s *gwAdminStore) upsertKeyRow(k cloudgw.KeyConfig) error {
 	allowJSON, _ := json.Marshal(k.ModelAllowlist)
-	_, err := s.db.Exec(`INSERT INTO gateway_keys (key,name,project,rpm_limit,tpm_limit,concurrency,monthly_token_quota,model_allowlist,created_at)
-		VALUES (?,?,?,?,?,?,?,?,?)
+	_, err := s.db.Exec(`INSERT INTO gateway_keys (key,name,project,rpm_limit,tpm_limit,concurrency,monthly_token_quota,model_allowlist,org,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(key) DO UPDATE SET name=excluded.name, project=excluded.project, rpm_limit=excluded.rpm_limit,
 			tpm_limit=excluded.tpm_limit, concurrency=excluded.concurrency, monthly_token_quota=excluded.monthly_token_quota,
-			model_allowlist=excluded.model_allowlist`,
-		k.Key, k.Name, k.Project, k.RPMLimit, k.TPMLimit, k.Concurrency, k.MonthlyTokenQuota, string(allowJSON), time.Now().UTC().Format(time.RFC3339))
+			model_allowlist=excluded.model_allowlist, org=excluded.org`,
+		k.Key, k.Name, k.Project, k.RPMLimit, k.TPMLimit, k.Concurrency, k.MonthlyTokenQuota, string(allowJSON), k.Org, time.Now().UTC().Format(time.RFC3339))
 	return err
 }
 
@@ -100,7 +108,7 @@ func (s *gwAdminStore) seed(keys []cloudgw.KeyConfig, adapters map[string]string
 }
 
 func (s *gwAdminStore) loadKeys() ([]cloudgw.KeyConfig, error) {
-	rows, err := s.db.Query(`SELECT key,name,project,rpm_limit,tpm_limit,concurrency,monthly_token_quota,model_allowlist FROM gateway_keys ORDER BY name,key`)
+	rows, err := s.db.Query(`SELECT key,name,project,rpm_limit,tpm_limit,concurrency,monthly_token_quota,model_allowlist,org FROM gateway_keys ORDER BY name,key`)
 	if err != nil {
 		return nil, err
 	}
@@ -108,11 +116,12 @@ func (s *gwAdminStore) loadKeys() ([]cloudgw.KeyConfig, error) {
 	var out []cloudgw.KeyConfig
 	for rows.Next() {
 		var k cloudgw.KeyConfig
-		var allow string
-		if err := rows.Scan(&k.Key, &k.Name, &k.Project, &k.RPMLimit, &k.TPMLimit, &k.Concurrency, &k.MonthlyTokenQuota, &allow); err != nil {
+		var allow, org string
+		if err := rows.Scan(&k.Key, &k.Name, &k.Project, &k.RPMLimit, &k.TPMLimit, &k.Concurrency, &k.MonthlyTokenQuota, &allow, &org); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(allow), &k.ModelAllowlist)
+		k.Org = org
 		out = append(out, k)
 	}
 	return out, rows.Err()
@@ -266,4 +275,19 @@ func (s *gwAdminStore) DeleteAdapter(adapter string) error {
 	_ = g.DeleteAdapter(adapter)
 	_, err = s.db.Exec(`DELETE FROM gateway_adapters WHERE adapter=?`, adapter)
 	return err
+}
+
+// atoiDefault 字符串转 int（失败回默认值；query 参数解析用）。
+func atoiDefault(s string, def int) int {
+	if s == "" {
+		return def
+	}
+	n := 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return def
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
 }

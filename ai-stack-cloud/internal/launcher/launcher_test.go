@@ -166,7 +166,7 @@ func TestK8sManifest(t *testing.T) {
 		"image: train-img:v1",
 		"nvidia.com/gpu: 4",
 		"name: PIME_MASTER_NODE_IP",
-		"value: pime-job-k-0.pime-job-k-svc",
+		`value: "pime-job-k-0.pime-job-k-svc"`, 
 		"PIME_NODE_RANK",
 		"job-completion-index",
 		"mountPath: /workspace/dataset",
