@@ -1,0 +1,1192 @@
+// ai-stack-cloud server：云端控制面主程序。
+//
+// 端口：
+//   - :8090 控制面 API + 控制台（C13）+ agent 心跳（C01）+ 用量接收（E03 上游）
+//   - :8091 统一推理网关（C04/C05）
+//
+// 装配：node.Registry（C01）→ sched.Scheduler（C02）→ queue.Queue（C03/C10）→
+// modelctl.Repo（C07）→ jobs.Manager（C09）→ autoscaler（C06）→ router（C05）→ cloudgw（C04）。
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"database/sql"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"ai-stack-cloud/internal/auth"
+	"ai-stack-cloud/internal/autoscaler"
+	"ai-stack-cloud/internal/billing"
+	"ai-stack-cloud/internal/catalog"
+	"ai-stack-cloud/internal/certs"
+	"ai-stack-cloud/internal/cloudgw"
+	"ai-stack-cloud/internal/console"
+	"ai-stack-cloud/internal/deployment"
+	"ai-stack-cloud/internal/engineadapter"
+	"ai-stack-cloud/internal/engines"
+	"ai-stack-cloud/internal/evals"
+	"ai-stack-cloud/internal/jobs"
+	"ai-stack-cloud/internal/launcher"
+	"ai-stack-cloud/internal/lora"
+	"ai-stack-cloud/internal/modelctl"
+	"ai-stack-cloud/internal/monitor"
+	"ai-stack-cloud/internal/node"
+	"ai-stack-cloud/internal/notify"
+	"ai-stack-cloud/internal/queue"
+	"ai-stack-cloud/internal/rbac"
+	"ai-stack-cloud/internal/relay"
+	"ai-stack-cloud/internal/release"
+	"ai-stack-cloud/internal/router"
+	"ai-stack-cloud/internal/sched"
+	"ai-stack-cloud/internal/sources"
+	"ai-stack-cloud/internal/store"
+	"ai-stack-cloud/internal/trace"
+	"ai-stack-cloud/internal/users"
+	"strconv"
+)
+
+func main() {
+	var (
+		dbPath            = flag.String("db", "/data/ai-stack-cloud/cloud.db", "SQLite 路径")
+		ctrlAddr          = flag.String("ctrl", ":8090", "控制面监听")
+		gwAddr            = flag.String("gw", ":8091", "统一推理网关监听")
+		modelPool         = flag.String("model-pool", "/data/ai-stack-cloud/models", "模型预下载池")
+		adminKeys         = flag.String("admin-keys", "", "控制台管理 Key（逗号分隔）")
+		gwRoutes          = flag.String("gw-routes", "", "网关路由 JSON：{路由名:[{model,weight,url}]}")
+		gwKeys            = flag.String("gw-keys", "", "网关业务 Key JSON：[{key,name,project,rpm_limit}]")
+		alertRulesJSON    = flag.String("alert-rules", "", "告警规则 JSON：[{name,series,op,threshold,severity}]")
+		hfEndpoint        = flag.String("hf-endpoint", envOr("PIME_HF_ENDPOINT", "https://huggingface.co"), "HuggingFace 源端点（可换内网镜像，如 https://hf-mirror.com）")
+		hfToken           = flag.String("hf-token", envOr("PIME_HF_TOKEN", ""), "HuggingFace Token（gated 仓库）")
+		msEndpoint        = flag.String("ms-endpoint", envOr("PIME_MS_ENDPOINT", "https://modelscope.cn"), "ModelScope 端点")
+		msToken           = flag.String("ms-token", envOr("PIME_MS_TOKEN", ""), "ModelScope Token（私有仓）")
+		traceSample       = flag.Float64("trace-sample", envFloat("PIME_TRACE_SAMPLE", 1.0), "请求级 trace 采样率 0~1（默认全量）")
+		traceRetentionH   = flag.Int("trace-retention-hours", envInt("PIME_TRACE_RETENTION_H", 72), "trace 保留窗口（小时）")
+		catalogPath       = flag.String("catalog", envOr("PIME_CATALOG", ""), "模型目录 JSON（可选；默认内置种子）")
+		tlsEnabled        = flag.Bool("tls", envOr("PIME_TLS", "") != "", "启用 TLS（自签 CA 自动签发，PRD §3.3）")
+		tlsCertDir        = flag.String("tls-cert-dir", envOr("PIME_TLS_DIR", "/data/ai-stack-cloud/pki"), "PKI 目录（ca.crt/ca.key/server.crt/server.key）")
+		tlsHosts          = flag.String("tls-hosts", envOr("PIME_TLS_HOSTS", "localhost"), "服务端证书 SAN 域名（逗号分隔）")
+		tlsIPs            = flag.String("tls-ips", envOr("PIME_TLS_IPS", "127.0.0.1"), "服务端证书 SAN IP（逗号分隔）")
+		notifyConfig      = flag.String("notify-config", envOr("PIME_NOTIFY_CONFIG", ""), "告警通知配置 JSON：{channels:[{type,url,secret}]}（D3）")
+		relayEnabled      = flag.Bool("relay", envOr("PIME_RELAY", "") != "", "启用院内前置机中转（B4：/pime/* 反代到云端）")
+		relayToken        = flag.String("relay-token", envOr("PIME_RELAY_TOKEN", ""), "relay token（与院端 relay.token_file 同源；空=不校验）")
+		relayCloudURL     = flag.String("relay-cloud-url", envOr("PIME_RELAY_CLOUD", "http://127.0.0.1:8090"), "中转目标云端地址（默认本控制面）")
+		authMode          = flag.String("auth-mode", envOr("PIME_AUTH_MODE", "local"), "认证模式 local/ldap/oidc（A1）")
+		ldapURL           = flag.String("ldap-url", envOr("PIME_LDAP_URL", "ldap://127.0.0.1:389"), "LDAP 目录地址")
+		ldapBindDN        = flag.String("ldap-bind-dn", envOr("PIME_LDAP_BIND_DN", "uid=%s,ou=people,dc=prime,dc=cn"), "LDAP bind DN 模板（%s=用户名）")
+		ldapBaseDN        = flag.String("ldap-base-dn", envOr("PIME_LDAP_BASE_DN", ""), "LDAP 基 DN")
+		oidcIssuer        = flag.String("oidc-issuer", envOr("PIME_OIDC_ISSUER", ""), "OIDC issuer（https）")
+		oidcClientID      = flag.String("oidc-client-id", envOr("PIME_OIDC_CLIENT_ID", "pime-console"), "OIDC client id")
+		oidcSecret        = flag.String("oidc-client-secret", envOr("PIME_OIDC_CLIENT_SECRET", ""), "OIDC client secret")
+		oidcRedirect      = flag.String("oidc-redirect", envOr("PIME_OIDC_REDIRECT", "http://127.0.0.1:8090/console"), "OIDC 回调")
+		loraPool          = flag.String("lora-pool", "/data/ai-stack-cloud/lora", "LoRA adapter 权重池")
+		gwAdapters        = flag.String("gw-adapters", envOr("PIME_GW_ADAPTERS", ""), "网关 LoRA 回注 JSON：{adapter名:基模型路由名}")
+		launcherKind      = flag.String("launcher", envOr("PIME_LAUNCHER", "none"), "任务运行时：none（占位报错）/ docker / k8s")
+		depLauncherKind   = flag.String("dep-launcher", envOr("PIME_DEP_LAUNCHER", "docker"), "Deployment 副本运行时：docker（docker CLI，DOCKER_HOST=ssh://节点）/ k8s（kubectl Pod）")
+		engineOTLPHTTP    = flag.String("engine-otlp-http", envOr("PIME_ENGINE_OTLP_HTTP", ":8092"), "引擎 OTLP HTTP 接收端口（明文，仅内网；空=禁用）")
+		evalEndpoint      = flag.String("eval-endpoint", envOr("PIME_EVAL_ENDPOINT", ""), "D2 评测目标端点（OpenAI 兼容全路径）")
+		evalAPIKey        = flag.String("eval-api-key", envOr("PIME_EVAL_KEY", ""), "评测用 API Key（走网关则全链路生效）")
+		evalJudgeEndpoint = flag.String("eval-judge-endpoint", envOr("PIME_EVAL_JUDGE", ""), "LLM-as-Judge 端点（空=仅精确/包含匹配）")
+		evalJudgeModel    = flag.String("eval-judge-model", envOr("PIME_EVAL_JUDGE_MODEL", ""), "Judge 模型名")
+		rbacAdminGroups   = flag.String("rbac-admin-groups", envOr("PIME_RBAC_ADMIN", "pime-admins"), "RBAC：admin 角色组名片段（逗号分隔）")
+		rbacSREGroups     = flag.String("rbac-sre-groups", envOr("PIME_RBAC_SRE", "pime-sre"), "RBAC：sre 角色组名片段")
+		rbacDevGroups     = flag.String("rbac-dev-groups", envOr("PIME_RBAC_DEV", "biz-dev"), "RBAC：developer 角色组名片段")
+		k8sNamespace      = flag.String("k8s-namespace", envOr("PIME_K8S_NS", "pime"), "k8s Launcher 目标 namespace")
+	)
+	flag.Parse()
+
+	st, err := store.Open(*dbPath)
+	if err != nil {
+		log.Fatalf("打开数据库 %s: %v", *dbPath, err)
+	}
+	defer func() { _ = st.Close() }()
+
+	reg := node.New(st.DB)
+	sch := sched.New(reg, st.DB)
+	q := queue.New(st.DB)
+	repo := modelctl.NewRepo(st.DB, *modelPool)
+	// 远程模型源：hf://（可指内网镜像）+ ms:// + s3://（AWS_* 环境变量）经 internal/sources；file:// 走本地复制
+	repo.Fetcher = modelctl.SourcesFetcher(sources.Options{
+		HFEndpoint: *hfEndpoint,
+		HFToken:    *hfToken,
+		MSEndpoint: *msEndpoint,
+		MSToken:    *msToken,
+	})
+	mon, err := monitor.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("监控存储初始化: %v", err)
+	}
+	// D3 告警通知：--notify-config 配置后，Ingest 触发的告警外推 webhook/IM
+	var notifier *notify.Notifier
+	if *notifyConfig != "" {
+		raw, err := os.ReadFile(*notifyConfig)
+		if err != nil {
+			log.Fatalf("读取通知配置: %v", err)
+		}
+		nc, err := notify.Load(raw)
+		if err != nil {
+			log.Fatalf("通知配置解析: %v", err)
+		}
+		notifier = notify.New(*nc)
+		log.Printf("告警通知已启用：%d 通道", len(nc.Channels))
+	}
+	_ = sch
+	_ = repo
+
+	// ---------- A3 TLS：自签 CA + 服务端证书（幂等）+ 信任导出 ----------
+	var tlsCfg *tls.Config
+	var pkiBundle *certs.Bundle
+	if *tlsEnabled {
+		pkiBundle, err = certs.EnsureCA(*tlsCertDir)
+		if err != nil {
+			log.Fatalf("PKI 初始化: %v", err)
+		}
+		hosts := splitComma(*tlsHosts)
+		ips := splitComma(*tlsIPs)
+		if err := pkiBundle.EnsureServerCert(hosts, ips, 825); err != nil {
+			log.Fatalf("服务端证书签发: %v", err)
+		}
+		tlsCfg, err = pkiBundle.TLSServerConfig()
+		if err != nil {
+			log.Fatalf("TLS 配置加载: %v", err)
+		}
+		log.Printf("TLS 已启用：CA=%s 服务端证书 SAN hosts=%v ips=%v（NotAfter %s）",
+			pkiBundle.CACert, hosts, ips, pkiBundle.NotAfter.Format("2006-01-02"))
+	}
+
+	// ---------- C01：agent 心跳 + 失联扫描 ----------
+	mux := http.NewServeMux()
+	// A3：信任导出（院端 certs/cloud-ca.crt 即此文件；无需鉴权，公钥材料）
+	// ---------- B4 院内前置机中转（可选） ----------
+	if *relayEnabled {
+		rs, err := relay.New(*relayCloudURL, *relayToken, filepath.Join(*tlsCertDir, "relay.db"))
+		if err != nil {
+			log.Fatalf("relay 初始化: %v", err)
+		}
+		defer func() { _ = rs.Close() }()
+		relaySrv := rs
+		_ = relaySrv
+		relayH := rs.Handler()
+		mux.Handle("/pime/", relayH)
+		mux.Handle("/relay/healthz", relayH)
+		mux.Handle("/relay/cache-log", relayH)
+		log.Printf("前置机中转已启用：/pime/* → %s（token 校验=%v）", *relayCloudURL, *relayToken != "")
+	}
+
+	mux.HandleFunc("/api/v1/pki/ca.crt", func(w http.ResponseWriter, r *http.Request) {
+		if pkiBundle == nil {
+			http.Error(w, "TLS 未启用", 404)
+			return
+		}
+		pem, err := pkiBundle.TrustBundlePEM()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-pem-file")
+		_, _ = w.Write(pem)
+	})
+	// 运维端点：healthz + Prometheus 文本 /metrics（12-17 外部核对补缺）
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		rows, err := st.DB.Query(`SELECT series, value FROM metrics ORDER BY series, ts`)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		defer rows.Close()
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		for rows.Next() {
+			var series string
+			var val float64
+			_ = rows.Scan(&series, &val)
+			metric := strings.NewReplacer("/", "_", ".", "_").Replace(series)
+			_, _ = fmt.Fprintf(w, "%s %g\n", metric, val)
+		}
+	})
+	mux.HandleFunc("/agent/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		var n node.Node
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+			http.Error(w, "body 无效: "+err.Error(), 400)
+			return
+		}
+		if err := reg.Heartbeat(n); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/agent/nodes", func(w http.ResponseWriter, r *http.Request) {
+		labels := map[string]string{}
+		for k, vs := range r.URL.Query() {
+			if len(vs) > 0 {
+				labels[k] = vs[0]
+			}
+		}
+		nodes, err := reg.List(labels)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, nodes)
+	})
+
+	// ---------- E03 上游：院端用量接收（batch + heartbeat）----------
+	mux.HandleFunc("/api/v1/usage/batch", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			TenantID string `json:"tenant_id"`
+			Events   []struct {
+				Ts              string `json:"ts"`
+				Model           string `json:"model"`
+				APIKeyID        string `json:"api_key_id"`
+				PromptTokens    int64  `json:"prompt_tokens"`
+				CompletionToken int64  `json:"completion_tokens"`
+				CachedTokens    int64  `json:"cached_tokens"`
+				Requests        int64  `json:"requests"`
+				ErrorCode       string `json:"error_code"`
+			} `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		tx, err := st.DB.Begin()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		for _, e := range body.Events {
+			_, err := tx.Exec(`INSERT INTO usage (ts, route, model, api_key_id, project, prompt_tokens, completion_tokens, cached_tokens, requests, error_code)
+				VALUES (?,?,?,?,?,?,?,?,?,?)`,
+				e.Ts, "edge", e.Model, e.APIKeyID, body.TenantID, e.PromptTokens, e.CompletionToken, e.CachedTokens, e.Requests, e.ErrorCode)
+			if err != nil {
+				_ = tx.Rollback()
+				http.Error(w, err.Error(), 500)
+				return
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.WriteHeader(200)
+	})
+	mux.HandleFunc("/api/v1/usage/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			TenantID string `json:"tenant_id"`
+			TS       string `json:"ts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		// 心跳记录为节点台账（tenant 即院端节点）
+		_ = reg.Heartbeat(node.Node{ID: "tenant-" + body.TenantID, Hostname: body.TenantID, Mode: "baremetal"})
+		w.WriteHeader(200)
+	})
+
+	// ---------- C11：监控（指标推送 + 查询 + 告警）----------
+	alertRules := []monitor.Rule{}
+	if *alertRulesJSON != "" {
+		if err := json.Unmarshal([]byte(*alertRulesJSON), &alertRules); err != nil {
+			log.Fatalf("alert-rules 解析: %v", err)
+		}
+	}
+	mux.HandleFunc("/api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		// D3：fired 外推在 Ingest 之后统一处理（见下方 notifyFired）
+		var pts []monitor.Point
+		if err := json.NewDecoder(r.Body).Decode(&pts); err != nil {
+			http.Error(w, "body 无效: "+err.Error(), 400)
+			return
+		}
+		fired, err := mon.Ingest(pts, alertRules)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		// D3：触发/恢复告警外推（notifier 配置时；异步不阻塞采集方）
+		if notifier != nil && len(fired) > 0 {
+			for _, a := range fired {
+				na := notify.Alert{TS: a.TS, Rule: a.Rule, Series: a.Series, Value: a.Value,
+					Threshold: a.Threshold, Severity: a.Severity, Message: a.Message}
+				go func(na notify.Alert) {
+					_ = notifier.Notify(context.Background(), na)
+				}(na)
+			}
+		}
+		writeJSON(w, map[string]any{"ingested": len(pts), "alerts": fired})
+	})
+	mux.HandleFunc("/api/v1/metrics/query", func(w http.ResponseWriter, r *http.Request) {
+		qs := r.URL.Query()
+		series := qs.Get("series")
+		minutes := 60
+		fmt.Sscanf(qs.Get("minutes"), "%d", &minutes)
+		pts, err := mon.Query(series, time.Now().Add(-time.Duration(minutes)*time.Minute), time.Now().Add(time.Minute))
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, pts)
+	})
+	mux.HandleFunc("/api/v1/metrics/series", func(w http.ResponseWriter, _ *http.Request) {
+		series, err := mon.ListSeries()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, series)
+	})
+	mux.HandleFunc("/api/v1/alerts", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			var body struct{ Rule, Series string }
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if err := mon.ResolveAlert(body.Rule, body.Series); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			w.WriteHeader(200)
+			return
+		}
+		alerts, err := mon.ActiveAlerts()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, alerts)
+	})
+
+	// gwHotRef：cloudgw 网关引用容器（网关创建晚于控制台构建，闭包经它取最新指针）
+	gwHotRef := &struct{ gw *cloudgw.Gateway }{}
+	// otelEndpoint：引擎 OTLP 上报端点（D1；网关配置时才有值，供 launcher 注入 env）
+	var otelEndpoint string
+
+	// 网关 Key / Adapter 控制台管理存储（SQLite 持久化；网关未配置时操作返回明确错误）
+	gwStore, err := newGWAdminStore(st.DB, func() *cloudgw.Gateway { return gwHotRef.gw })
+	if err != nil {
+		log.Fatalf("网关管理存储初始化: %v", err)
+	}
+
+	// ---------- C08 灰度发布（Go 版并入） ----------
+	relStore, err := release.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("发布存储初始化: %v", err)
+	}
+	releaseOrch := &release.Orchestrator{Store: relStore}
+	// 观测源：monitor 系列（engine.p99/<route> 与 usage error 聚合）
+	releaseOrch.Observer = monitorObserver{db: st.DB}
+	// 权重：cloudgw 真热更（网关未配置时回落日志占位，发布单仍可编排演练）
+	releaseOrch.Weights = gwHotWeights{ref: gwHotRef}
+	log.Printf("发布控制器权重热更：已接线 cloudgw（SetRouteWeights；网关未配置时返回明确错误）")
+
+	// ---------- A1 统一认证 Provider 构建（groups 供 A2 RBAC 映射） ----------
+	var authProvider func(user, secret string) (string, string, error)
+	authGroups := map[string][]string{} // subject → groups（登录时缓存；RBAC 查询用）
+	switch *authMode {
+	case "ldap":
+		lp := &auth.LDAPProvider{Cfg: auth.Config{Mode: auth.ModeLDAP, LDAPURL: *ldapURL, LDAPBindDN: *ldapBindDN, LDAPBaseDN: *ldapBaseDN}}
+		authProvider = func(user, secret string) (string, string, error) {
+			res, err := lp.Authenticate(context.Background(), user, secret)
+			if err != nil {
+				return "", "", err
+			}
+			authGroups[res.Subject] = res.Groups
+			return res.Subject, res.DisplayName, nil
+		}
+		log.Printf("认证模式: LDAP（%s）", *ldapURL)
+	case "oidc":
+		op := &auth.OIDCProvider{Cfg: auth.Config{Mode: auth.ModeOIDC, OIDCIssuer: *oidcIssuer, OIDCClientID: *oidcClientID, OIDCClientSecret: *oidcSecret, OIDCRedirectURL: *oidcRedirect}}
+		authProvider = func(user, secret string) (string, string, error) {
+			res, err := op.Authenticate(context.Background(), user, secret)
+			if err != nil {
+				return "", "", err
+			}
+			authGroups[res.Subject] = res.Groups
+			return res.Subject, res.DisplayName, nil
+		}
+		log.Printf("认证模式: OIDC（%s）", *oidcIssuer)
+	default:
+		log.Printf("认证模式: local（静态管理 Key）")
+	}
+
+	// ---------- N-7：模型目录（内置种子 + 可选 catalog.json 叠加） ----------
+	cat := catalog.Default()
+	if *catalogPath != "" {
+		if err := cat.LoadJSON(*catalogPath); err != nil {
+			log.Fatalf("模型目录加载 %s: %v", *catalogPath, err)
+		}
+		log.Printf("模型目录：内置 %d 条 + 自定义（%s）", len(cat.Search("")), *catalogPath)
+	}
+
+	// ---------- N-5：trace 存储（控制面查询 + 网关采样共用） ----------
+	var traceStore *trace.Store
+
+	// ---------- N-6：LoRA adapter 注册表（控制台端点 + 引擎挂载参数共用） ----------
+	loraReg, err := lora.NewRegistry(st.DB, *loraPool)
+	if err != nil {
+		log.Fatalf("LoRA 注册表初始化: %v", err)
+	}
+	loraReg.Fetcher = modelctl.SourcesFetcher(sources.Options{
+		HFEndpoint: *hfEndpoint, HFToken: *hfToken,
+		MSEndpoint: *msEndpoint, MSToken: *msToken,
+	})
+	// ---------- C13：控制台 ----------
+	var adminKeyList []string
+	for _, k := range splitComma(*adminKeys) {
+		adminKeyList = append(adminKeyList, k)
+	}
+	// ---------- 计费（D-计费） ----------
+	billingStore, err := billing.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("计费存储初始化: %v", err)
+	}
+	billingAdapt := &billing.SinkAdapter{Store: billingStore}
+
+	// ---------- D2 质量评测 ----------
+	evalStore, err := evals.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("评测存储初始化: %v", err)
+	}
+	evalRunner := &evals.Runner{}
+
+	// ---------- A4 多用户/组织 + A2 RBAC 接线 ----------
+	usersStore, err := users.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("用户存储初始化: %v", err)
+	}
+	roleBindings := &rbac.RoleBindings{
+		AdminGroups:     splitComma(*rbacAdminGroups),
+		SREGroups:       splitComma(*rbacSREGroups),
+		DeveloperGroups: splitComma(*rbacDevGroups),
+	}
+	groupsFn := func(subject string) []string { return authGroups[subject] }
+	jobLauncher := pickLauncher(*launcherKind, *k8sNamespace)
+	// D1：launcher 支持 OTEL 时注入引擎上报端点（接口断言，不破坏 Launcher 契约）
+	if epSetter, ok := jobLauncher.(interface{ SetOTELEndpoint(string) }); ok && otelEndpoint != "" {
+		epSetter.SetOTELEndpoint(otelEndpoint)
+	}
+	// ---------- Deployment 对象（模型 × 副本 × 后端参数；与模型解耦）----------
+	depStore, err := deployment.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("Deployment 存储初始化: %v", err)
+	}
+	depDocker := &deployment.DockerReplicaLauncher{Runner: launcher.LocalRunner{}}
+	var depLauncher deployment.ReplicaLauncher = depDocker
+	switch strings.ToLower(*depLauncherKind) {
+	case "k8s", "kubernetes":
+		depLauncher = &deployment.K8sReplicaLauncher{Runner: launcher.LocalRunner{}, Namespace: *k8sNamespace}
+		log.Printf("Deployment 副本运行时：k8s（kubectl Pod，namespace=%s）", *k8sNamespace)
+	default:
+		log.Printf("Deployment 副本运行时：docker（DOCKER_HOST=ssh://<节点>）")
+	}
+	depCtrl := &deployment.Controller{
+		Store:    depStore,
+		Sched:    sch,
+		Repo:     repo,
+		Launcher: depLauncher,
+		Prober:   deployment.DefaultProbe,
+		SetRoute: func(route string, targets []deployment.RouteTarget) error {
+			if gwHotRef.gw == nil {
+				return nil // 网关未配置：不同步路由（部署对象仍可管理）
+			}
+			ts := make([]cloudgw.Target, 0, len(targets))
+			for _, t := range targets {
+				ts = append(ts, cloudgw.Target{Model: t.Model, Weight: t.Weight, URL: t.URL})
+			}
+			return gwHotRef.gw.SetRouteTargets(route, ts)
+		},
+		Logf: log.Printf,
+	}
+	evCfg := evals.Config{
+		Endpoint:      *evalEndpoint,
+		APIKey:        *evalAPIKey,
+		JudgeEndpoint: *evalJudgeEndpoint,
+		JudgeModel:    *evalJudgeModel,
+		Concurrency:   4,
+	}
+	consoleH, err := buildConsole(st.DB, reg, q, repo, adminKeyList, cat, loraReg, jobLauncher, authProvider, *authMode, releaseOrch, gwHotRef, roleBindings, groupsFn, usersStore, evalStore, evalRunner, evCfg, billingStore, depCtrl, gwStore)
+	if err != nil {
+		log.Fatalf("控制台初始化: %v", err)
+	}
+	// N-5：请求级 trace 查询（GET /api/v1/trace?id=… 或 ?route=&model=&hours=）
+	mux.HandleFunc("/api/v1/trace", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if traceStore == nil {
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"enabled":false,"reason":"网关未配置（--gw-routes），trace 未启动"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if id := r.URL.Query().Get("id"); id != "" {
+			sp, err := traceStore.Get(id)
+			if err != nil {
+				http.Error(w, "trace 不存在", 404)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(sp)
+			return
+		}
+		hours := 1.0
+		if hv := r.URL.Query().Get("hours"); hv != "" {
+			fmt.Sscanf(hv, "%f", &hours)
+		}
+		route := r.URL.Query().Get("route")
+		model := r.URL.Query().Get("model")
+		if r.URL.Query().Get("summary") == "1" {
+			sum, err := traceStore.Summary(route, time.Now().Add(-time.Duration(hours*float64(time.Hour))))
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(sum)
+			return
+		}
+		limit := 100
+		if lv := r.URL.Query().Get("limit"); lv != "" {
+			fmt.Sscanf(lv, "%d", &limit)
+		}
+		items, err := traceStore.List(route, model, time.Now().Add(-time.Duration(hours*float64(time.Hour))), limit)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if items == nil {
+			items = []trace.Span{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	})
+	mux.Handle("/", consoleH)
+
+	// 失联扫描（每 15s 一次；60s 失联阈值由 Registry 控制）
+	go func() {
+		for {
+			time.Sleep(15 * time.Second)
+			if lost, err := reg.Sweep(); err == nil && len(lost) > 0 {
+				log.Printf("节点失联标记 unavailable: %v", lost)
+			}
+		}
+	}()
+
+	// ---------- C04/C05：统一推理网关 ----------
+	// 网关只要配了 gw-keys 就启动：路由可为空（静态 gw-routes 可选；Deployment 的 running 副本经
+	// SetRouteTargets 动态挂路由，路由名 = Deployment 名）。
+	if *gwKeys != "" {
+		routes := map[string][]cloudgw.Target{}
+		if strings.TrimSpace(*gwRoutes) != "" {
+			if err := json.Unmarshal([]byte(*gwRoutes), &routes); err != nil {
+				log.Fatalf("gw-routes 解析: %v", err)
+			}
+		}
+		var keys []cloudgw.KeyConfig
+		if err := json.Unmarshal([]byte(*gwKeys), &keys); err != nil {
+			log.Fatalf("gw-keys 解析: %v", err)
+		}
+		// 网关 Key / Adapter 持久化：flags 作种子覆盖写入 → 全量从表加载（控制台增删改重启后保留）
+		if err := gwStore.seed(keys, parseAdapters(*gwAdapters)); err != nil {
+			log.Fatalf("网关配置种子写入: %v", err)
+		}
+		dbKeys, err := gwStore.loadKeys()
+		if err != nil {
+			log.Fatalf("网关 Key 加载: %v", err)
+		}
+		dbAdapters, err := gwStore.loadAdapters()
+		if err != nil {
+			log.Fatalf("网关 Adapter 加载: %v", err)
+		}
+		gw, err := cloudgw.New(&cloudgw.Config{Keys: dbKeys, Routes: routes, Adapters: dbAdapters}, &usageMeter{db: st.DB})
+		if err != nil {
+			log.Fatalf("网关初始化: %v", err)
+		}
+		// 月度 token 限额闸门（任一 key 配了 monthly_token_quota 才有意义；统一挂上，quota=0 的 key 不检查）
+		gw.WithMonthlyQuota(&usageMeter{db: st.DB})
+		// 计费：finish 按 usage×价格扣 Key 额度 + 请求前超额闸门
+		gw.WithBilling(billingAdapt)
+		gwHotRef.gw = gw
+		// N-5 请求级 LLM trace：traceStore 挂网关（查询端点已在控制面装配）
+		ts, err := trace.NewStore(st.DB, *traceSample)
+		if err != nil {
+			log.Fatalf("trace 存储初始化: %v", err)
+		}
+		traceStore = ts
+		gw.WithTracer(traceStore)
+		// D1 引擎侧 trace：OTLP 接收端点（引擎经 OTEL env 上报，按 trace_id 关联网关 span）
+		engIngest, err := engineadapter.NewIngest(st.DB)
+		if err != nil {
+			log.Fatalf("引擎 trace 初始化: %v", err)
+		}
+		mux.Handle("/api/v1/engine/otlp", engIngest.Handler())
+		// 方案 A：明文 HTTP OTLP 端口（引擎容器不信任自签 CA；仅内网）
+		if *engineOTLPHTTP != "" {
+			muxOTLP := http.NewServeMux()
+			muxOTLP.Handle("/api/v1/engine/otlp", engIngest.Handler())
+			go func() {
+				log.Printf("引擎 OTLP HTTP 接收: http://0.0.0.0%s/api/v1/engine/otlp", *engineOTLPHTTP)
+				if err := http.ListenAndServe(*engineOTLPHTTP, muxOTLP); err != nil {
+					log.Printf("OTLP HTTP 端口退出: %v", err)
+				}
+			}()
+		}
+		mux.HandleFunc("/api/v1/engine/trace", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Query().Get("summary") == "1" {
+				sums, err := engIngest.Summary(r.URL.Query().Get("route"))
+				if err != nil {
+					http.Error(w, err.Error(), 500)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(sums)
+				return
+			}
+			spans, err := engIngest.List(r.URL.Query().Get("route"), r.URL.Query().Get("model"), 200)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(spans)
+		})
+		otelEndpoint = *ctrlAddr // 控制面地址即 OTLP 接收端点（同进程；生产部署经内网可达地址）
+		go func() {
+			tk := time.NewTicker(time.Hour)
+			defer tk.Stop()
+			for range tk.C {
+				if n, err := traceStore.Retention(time.Duration(*traceRetentionH) * time.Hour); err != nil {
+					log.Printf("trace 清理失败: %v", err)
+				} else if n > 0 {
+					log.Printf("trace 清理 %d 条", n)
+				}
+				_ = traceStore.Flush()
+			}
+		}()
+		_ = router.New(nil) // C05 路由器已就绪；实例指标接入后启用
+		go func() {
+			if tlsCfg != nil {
+				log.Printf("统一推理网关: https://%s", *gwAddr)
+				if err := http.ListenAndServeTLS(*gwAddr, pkiBundle.Cert, pkiBundle.Key, gw); err != nil {
+					log.Printf("网关退出: %v", err)
+				}
+				return
+			}
+			log.Printf("统一推理网关: %s", *gwAddr)
+			if err := http.ListenAndServe(*gwAddr, gw); err != nil {
+				log.Printf("网关退出: %v", err)
+			}
+		}()
+	}
+
+	// C06 自动扩缩：每 10s 评估带策略的 Deployment（P99=近 60s 网关 TTFT P99；Running=近 60s 样本数）
+	autoscaleScaler := autoscaler.New(func(model string, replicas int) error { return depCtrl.Scale(model, replicas) })
+	go func() {
+		tk := time.NewTicker(10 * time.Second)
+		defer tk.Stop()
+		for range tk.C {
+			autoscaleOnce(depCtrl, autoscaleScaler, engineSignalProvider(depCtrl, traceStore, time.Now()), log.Printf)
+		}
+	}()
+
+	// Deployment 控制器：引擎 OTLP 端点 + 周期收敛（5s；幂等，无部署时为空转）
+	depDocker.OTELEndpoint = otelEndpoint
+	go func() {
+		for {
+			time.Sleep(5 * time.Second)
+			if err := depCtrl.Reconcile(); err != nil {
+				log.Printf("[deployment] reconcile: %v", err)
+			}
+		}
+	}()
+
+	if tlsCfg != nil {
+		log.Printf("控制面: https://%s（TLS 已启用；院端信任 CA: GET /api/v1/pki/ca.crt）", *ctrlAddr)
+		if err := http.ListenAndServeTLS(*ctrlAddr, pkiBundle.Cert, pkiBundle.Key, mux); err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		log.Printf("控制面: %s（C01 心跳 /api/agent、C13 控制台 /、E03 用量接收）", *ctrlAddr)
+		if err := http.ListenAndServe(*ctrlAddr, mux); err != nil {
+			log.Fatal(err)
+		}
+	}
+}
+
+// parseAdapters 解析网关 LoRA 回注配置（空串返回 nil）。
+func parseAdapters(raw string) map[string]string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		log.Fatalf("gw-adapters 解析: %v", err)
+	}
+	return m
+}
+
+func envFloat(key string, def float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl.Repo, keys []string, cat *catalog.Catalog, loraReg *lora.Registry, launch jobs.Launcher, authProvider func(user, secret string) (string, string, error), authMode string, relOrch *release.Orchestrator, gwHotRef *struct{ gw *cloudgw.Gateway }, roleBindings *rbac.RoleBindings, groupsFn func(subject string) []string, us *users.Store, evStore *evals.Store, evRunner *evals.Runner, evalCfg evals.Config, bs *billing.Store, depCtrl *deployment.Controller, gwAdmin *gwAdminStore) (http.Handler, error) {
+	mgr := jobs.NewManager(db, q, launch)
+	// 真实节点分配：从在线节点取 Hostname（DockerLauncher 经 DOCKER_HOST=ssh://<host> 远程拉起）
+	mgr.AssignNodes = func(n int, spec *jobs.Spec) []string {
+		online, err := reg.List(nil)
+		if err != nil {
+			return nil
+		}
+		var hosts []string
+		for _, nd := range online {
+			if nd.Status == "online" && nd.Hostname != "" {
+				hosts = append(hosts, nd.Hostname)
+			}
+		}
+		if len(hosts) > n {
+			hosts = hosts[:n]
+		}
+		return hosts
+	}
+	c, err := console.New(db, console.Deps{
+		Keys:              keys,
+		AuthProvider:      authProvider,
+		RoleBindings:      roleBindings,
+		GroupsFromSubject: groupsFn,
+		ListUsers:         func() (any, error) { return us.List() },
+		CreateUser: func(raw []byte) (any, error) {
+			var body struct {
+				users.User
+				Password string `json:"password"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				return nil, err
+			}
+			if err := us.CreateUser(body.User, body.Password); err != nil {
+				return nil, err
+			}
+			return us.Get(body.User.Username)
+		},
+		SetUserRole:     us.SetRole,
+		SetUserDisabled: us.SetDisabled,
+		DeleteUser:      us.Delete,
+		SetUserPassword: us.SetPassword,
+		UserAuth:        us.Authenticate,
+		ListOrgs:        func() (any, error) { return us.ListOrgs() },
+		CreateOrg: func(raw []byte) (any, error) {
+			var o users.Org
+			if err := json.Unmarshal(raw, &o); err != nil {
+				return nil, err
+			}
+			if err := us.CreateOrg(o); err != nil {
+				return nil, err
+			}
+			return o, nil
+		},
+		UpdateOrg: us.UpdateOrg,
+		DeleteOrg: us.DeleteOrg,
+		CreateEval: func(model string, dataset json.RawMessage) (any, error) {
+			var cases []evals.Case
+			if err := json.Unmarshal(dataset, &cases); err != nil {
+				return nil, fmt.Errorf("dataset 应为 [{prompt,expected}] 数组: %w", err)
+			}
+			ds := evals.Dataset{Cases: cases}
+			id, err := evStore.Create(model, ds)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"id": id, "total": len(ds.Cases), "status": "pending"}, nil
+		},
+		RunEval: func(id int64) (any, error) {
+			r, err := evStore.Get(id)
+			if err != nil {
+				return nil, err
+			}
+			var dsRaw string
+			if err := evStore.DB.QueryRow(`SELECT dataset FROM evals WHERE id=?`, id).Scan(&dsRaw); err != nil {
+				return nil, err
+			}
+			var ds evals.Dataset
+			_ = json.Unmarshal([]byte(dsRaw), &ds)
+			go func() {
+				if _, err := evRunner.Run(context.Background(), id, evStore, evals.Config{
+					Endpoint: evalCfg.Endpoint, APIKey: evalCfg.APIKey, Model: r.Model,
+					JudgeEndpoint: evalCfg.JudgeEndpoint, JudgeModel: evalCfg.JudgeModel,
+					Concurrency: 4,
+				}, ds); err != nil {
+					log.Printf("评测 %d 失败: %v", id, err)
+					_ = evStore.SetStatus(id, evals.StatusFailed)
+				}
+			}()
+			return map[string]any{"id": id, "status": "running"}, nil
+		},
+		GetEval:    func(id int64) (any, error) { return evStore.Get(id) },
+		ListEvals:  func() (any, error) { return evStore.List() },
+		ListPrices: func() (any, error) { return bs.ListPrices() },
+		SetPrice: func(raw []byte) (any, error) {
+			var p billing.ModelPrice
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+			if err := bs.SetPrice(p); err != nil {
+				return nil, err
+			}
+			return p, nil
+		},
+		DeletePrice:  bs.DeletePrice,
+		ListKeyQuota: func() (any, error) { return bs.ListKeyQuotas() },
+		SetKeyQuota:  bs.SetQuota,
+		AddKeyQuota: func(name string, deltaMu int64) (any, error) {
+			remain, err := bs.AddQuota(name, deltaMu)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"name": name, "remain_mu": remain}, nil
+		},
+		AuthMode:    authMode,
+		ListCatalog: func(query string) (any, error) { return cat.Search(query), nil },
+		CatalogPrefill: func(name, version string) (any, error) {
+			e, ok := cat.Lookup(name)
+			if !ok {
+				return nil, fmt.Errorf("目录中不存在模型 %s", name)
+			}
+			return e.Prefill(version), nil
+		},
+		ListLora:    func(baseModel string) (any, error) { return loraReg.List(baseModel) },
+		ListEngines: func() (any, error) { return engines.Default().List(), nil },
+		SetRouteWeights: func(route, newModel string, newWeight, oldWeight int) error {
+			if gwHotRef == nil || gwHotRef.gw == nil {
+				return fmt.Errorf("网关未配置，无法热更权重")
+			}
+			return gwHotRef.gw.SetRouteWeights(route, newModel, newWeight, oldWeight)
+		},
+		GetRouteWeights: func(route string) (any, error) {
+			if gwHotRef == nil || gwHotRef.gw == nil {
+				return nil, fmt.Errorf("网关未配置")
+			}
+			return gwHotRef.gw.RouteWeightsSnapshot(route)
+		},
+		// Deployment 自动扩缩策略（C06）
+		GetDeploymentAutoscale: func(name string) (any, error) {
+			p, err := depCtrl.Store.GetAutoscale(name)
+			if err != nil {
+				return nil, err
+			}
+			if p == nil {
+				return deployment.AutoscalePolicy{Deployment: name, Enabled: false, MinReplicas: 1, MaxReplicas: 4, ScaleDownAfterS: 600, CooldownS: 600}, nil
+			}
+			return p, nil
+		},
+		SetDeploymentAutoscale: func(name string, raw []byte) (any, error) {
+			var p deployment.AutoscalePolicy
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+			p.Deployment = name
+			if _, err := depCtrl.Store.Get(name); err != nil {
+				return nil, err // 部署必须存在
+			}
+			if err := depCtrl.Store.SetAutoscale(p); err != nil {
+				return nil, err
+			}
+			return depCtrl.Store.GetAutoscale(name)
+		},
+		DeleteDeploymentAutoscale: func(name string) error { return depCtrl.Store.DeleteAutoscale(name) },
+		// 用量成本 / 卡时统计
+		UsageCost: func(hours int) (any, error) { return usageCostRows(db, bs, hours) },
+		GPUHours:  func(hours int) (any, error) { return depCtrl.GPUHours(hours) },
+		// 网关 API Key / LoRA 适配器（运行期管理，控制台「网关」视图）
+		ListGwKeys:      func() (any, error) { return gwAdmin.ListKeys() },
+		UpsertGwKey:     func(raw []byte) (any, error) { return gwAdmin.UpsertKey(raw) },
+		DeleteGwKey:     func(k string) error { return gwAdmin.DeleteKey(k) },
+		ListGwAdapters:  func() (any, error) { return gwAdmin.ListAdapters() },
+		UpsertGwAdapter: func(raw []byte) (any, error) { return gwAdmin.UpsertAdapter(raw) },
+		DeleteGwAdapter: func(a string) error { return gwAdmin.DeleteAdapter(a) },
+		// Deployment 对象：创建/扩缩/重启后异步收敛（不阻塞 HTTP；5s 周期 Reconcile 兜底）
+		ListDeployments: func() (any, error) { return depCtrl.Store.List() },
+		CreateDeployment: func(raw []byte) (any, error) {
+			var sp deployment.Spec
+			if err := json.Unmarshal(raw, &sp); err != nil {
+				return nil, err
+			}
+			d, err := depCtrl.Store.Create(sp)
+			if err != nil {
+				return nil, err
+			}
+			go func() { _ = depCtrl.Reconcile() }()
+			return depCtrl.Store.Get(d.Spec.Name)
+		},
+		DeleteDeployment: func(name string) error { return depCtrl.DeleteDeployment(name) },
+		ScaleDeployment: func(name string, replicas int) (any, error) {
+			d, err := depCtrl.Store.Get(name)
+			if err != nil {
+				return nil, err
+			}
+			d.Spec.Replicas = replicas
+			if err := depCtrl.Store.SetSpec(d.Spec); err != nil {
+				return nil, err
+			}
+			go func() { _ = depCtrl.Reconcile() }()
+			return depCtrl.Store.Get(name)
+		},
+		RestartDeployment: func(name string) (any, error) { return depCtrl.RestartDeployment(name) },
+		// C08 发布单：Run 前台阻塞（每步观察窗），HTTP 侧异步起 goroutine 返回 running
+		CreateRelease: func(route, newModel string, steps []release.Step, gates release.GateCfg) (any, error) {
+			return relOrch.Create(route, newModel, steps, gates)
+		},
+		RunRelease: func(id int64) (any, error) {
+			if _, err := relOrch.Get(id); err != nil {
+				return nil, err
+			}
+			go func() {
+				if _, err := relOrch.Run(id); err != nil {
+					log.Printf("发布 %d 失败: %v", id, err)
+				}
+			}()
+			return map[string]any{"id": id, "status": "running"}, nil
+		},
+		ListReleases: func() (any, error) { return relOrch.List() },
+		GetRelease:   func(id int64) (any, error) { return relOrch.Get(id) },
+		AbortRelease: func(id int64) (any, error) { return relOrch.Abort(id) },
+		ListQuota:    func() (any, error) { return q.ListQuotas() },
+		SetQuota: func(project string, maxGpus, maxJobs int) error {
+			return q.SetQuota(queue.Quota{Project: project, MaxGPUs: maxGpus, MaxJobs: maxJobs})
+		},
+		RegisterLora: func(raw []byte) (any, error) {
+			var a lora.Adapter
+			if err := json.Unmarshal(raw, &a); err != nil {
+				return nil, err
+			}
+			return loraReg.Register(a)
+		},
+		DeleteLora: func(name, version string) error { return loraReg.Delete(name, version) },
+		ListNodes:  func(labels map[string]string) (any, error) { return reg.List(labels) },
+		SetLabels:  func(id string, labels map[string]string) error { return reg.SetLabels(id, labels) },
+		ListModels: func() (any, error) { return repo.List() },
+		ImportModel: func(raw []byte) (any, error) {
+			var m modelctl.Metadata
+			if err := json.Unmarshal(raw, &m); err != nil {
+				return nil, err
+			}
+			return repo.Import(m)
+		},
+		DeleteModel: func(name, version string) error { return repo.Delete(name, version) },
+		ListJobs:    func() (any, error) { return jobList(db) },
+		SubmitJob: func(raw []byte) (any, error) {
+			id, pos, err := mgr.Submit(raw)
+			if err != nil {
+				return nil, err
+			}
+			out := map[string]any{"id": id}
+			if pos != nil {
+				out["queued"] = true
+				out["position"] = pos
+			}
+			return out, nil
+		},
+		GetJob:         func(id string) (any, error) { return mgr.Get(id) },
+		JobLogs:        func(id string, tail int) (string, error) { return mgr.Logs(id, tail) },
+		UsageByProject: func(project string) (any, error) { return q.ProjectUsage(project) },
+		UsageByKey:     func(key string) (any, error) { return usageByKey(db, key) },
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// ---------- 用量计量写入（C04 meter 接口）----------
+
+type usageMeter struct{ db *sql.DB }
+
+func (u *usageMeter) Record(ts, route, model, keyID, project string, prompt, completion, cached, requests int64, errCode string) {
+	_, _ = u.db.Exec(`INSERT INTO usage (ts, route, model, api_key_id, project, prompt_tokens, completion_tokens, cached_tokens, requests, error_code)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`, ts, route, model, keyID, project, prompt, completion, cached, requests, errCode)
+}
+
+// MonthTokens 实现MonthlyQuota：该 key 自本月 1 日 0 点（UTC）起的 prompt+completion 累计。
+// ts 是 RFC3339 文本，前缀比较（本月起始字符串 <= ts）即月份过滤。
+func (u *usageMeter) MonthTokens(keyID string) (int64, error) {
+	monthStart := time.Now().UTC().Format("2006-01") + "-01T00:00:00Z"
+	var sum int64
+	err := u.db.QueryRow(`SELECT COALESCE(SUM(prompt_tokens+completion_tokens),0) FROM usage
+		WHERE api_key_id=? AND ts>=?`, keyID, monthStart).Scan(&sum)
+	return sum, err
+}
+
+func usageByKey(db *sql.DB, key string) (any, error) {
+	rows, err := db.Query(`SELECT COALESCE(SUM(requests),0), COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0)
+		FROM usage WHERE api_key_id=?`, key)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var reqs, prompt, comp int64
+	if rows.Next() {
+		if err := rows.Scan(&reqs, &prompt, &comp); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]int64{"requests": reqs, "prompt_tokens": prompt, "completion_tokens": comp}, nil
+}
+
+func jobList(db *sql.DB) (any, error) {
+	rows, err := db.Query(`SELECT id, kind, project, status, gpus, submitted_at, updated_at FROM jobs ORDER BY submitted_at DESC LIMIT 200`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var id, kind, project, status, sub, upd string
+		var gpus int
+		if err := rows.Scan(&id, &kind, &project, &status, &gpus, &sub, &upd); err != nil {
+			return nil, err
+		}
+		out = append(out, map[string]any{"id": id, "kind": kind, "project": project, "status": status, "gpus": gpus, "submitted_at": sub, "updated_at": upd})
+	}
+	return out, rows.Err()
+}
+
+// ---------- C06 扩缩容（控制台装配处持有 Scaler）----------
+
+func pickLauncher(kind, namespace string) jobs.Launcher {
+	switch kind {
+	case "docker":
+		log.Printf("Launcher：docker（dev 单机 + DOCKER_HOST 远端 train）")
+		return launcher.NewDocker(nil)
+	case "k8s":
+		log.Printf("Launcher：k8s（Indexed Job，namespace=%s）", namespace)
+		return launcher.NewK8s(nil, namespace)
+	default:
+		return nopLauncher{} // 提交报「部署层未接入」，控制台仍可浏览全部功能
+	}
+}
+
+type nopLauncher struct{}
+
+func (nopLauncher) Start(jobID string, spec *jobs.Spec, nodes []string) ([]string, string, error) {
+	return nil, "", fmt.Errorf("部署层未接入容器运行时（docker/k8s Launcher）")
+}
+func (nopLauncher) EnvFor(jobID string, spec *jobs.Spec, nodes []string, rank int) map[string]string {
+	return jobs.TrainEnv(spec, nodes, rank)
+}
+func (nopLauncher) Stop(handles []string) error                  { return nil }
+func (nopLauncher) Logs(handle string, tail int) (string, error) { return "", nil }
+
+func splitComma(s string) []string {
+	var out []string
+	for _, p := range splitStr(s, ",") {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func splitStr(s, sep string) []string {
+	var out []string
+	start := 0
+	for i := 0; i+len(sep) <= len(s); i++ {
+		if s[i:i+len(sep)] == sep {
+			out = append(out, s[start:i])
+			start = i + len(sep)
+			i += len(sep) - 1
+		}
+	}
+	out = append(out, s[start:])
+	return out
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+var _ = os.Getenv
+
+// monitorObserver 观测源：request_traces 现算（每请求一个 span，含 total_ms/err_code）。
+// 旧实现读 monitor series engine.p99/<route>，但代码库无写入方（series 恒空）→
+// 发布观察窗永远 no samples → min_samples 门禁恒失败。改为直接对 traces 现算：
+// n=窗口 span 数、p99=total_ms 窗口 P99、错误率=err_code 非空占比。
+type monitorObserver struct{ db *sql.DB }
+
+func (m monitorObserver) Observe(route string, from time.Time) (int64, float64, float64, error) {
+	rows, err := m.db.Query(`SELECT COALESCE(total_ms,0), err_code FROM request_traces
+		WHERE route=? AND ts>=?`, route, from.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer rows.Close()
+	var durs []float64
+	var errs int64
+	var n int64
+	for rows.Next() {
+		var d float64
+		var ec string
+		if err := rows.Scan(&d, &ec); err != nil {
+			return 0, 0, 0, err
+		}
+		n++
+		durs = append(durs, d)
+		if ec != "" {
+			errs++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, 0, err
+	}
+	if n == 0 {
+		return 0, 0, 0, fmt.Errorf("no samples")
+	}
+	sort.Float64s(durs)
+	idx := int(float64(n-1) * 0.99)
+	return n, durs[idx], float64(errs) / float64(n) * 100, nil
+}
+
+// gwHotWeights release→cloudgw 权重热更适配器（经引用容器取网关，兼容创建时序）。
+type gwHotWeights struct {
+	ref *struct{ gw *cloudgw.Gateway }
+}
+
+func (w gwHotWeights) SetWeights(route, newModel string, newWeight, oldWeight int) error {
+	if w.ref == nil || w.ref.gw == nil {
+		return fmt.Errorf("网关未配置，无法热更权重")
+	}
+	if err := w.ref.gw.SetRouteWeights(route, newModel, newWeight, oldWeight); err != nil {
+		return err
+	}
+	snap, _ := w.ref.gw.RouteWeightsSnapshot(route)
+	log.Printf("[release] 权重推进 %s: %s→%d%%（其余 %v）", route, newModel, newWeight, snap)
+	return nil
+}
+
+// logWeights 网关未配置时的占位（发布单可编排演练，权重只记日志）。
+type logWeights struct{ route string }
+
+func (logWeights) SetWeights(route, newModel string, newWeight, oldWeight int) error {
+	log.Printf("[release] 权重推进（占位，网关未配置） %s: new=%d%% old=%d%%", route, newWeight, oldWeight)
+	return nil
+}

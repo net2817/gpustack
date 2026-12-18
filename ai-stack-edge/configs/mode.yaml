@@ -1,0 +1,37 @@
+# 业务模式：决定"用不用在线能力"。与网络形态（能不能联）正交。
+#   online   使用云端能力（拉模型、上报用量）
+#   offline  完全本地（U 盘导入模型、用量留本地）
+#
+# 关联约束：
+#   network.mode = isolated 时，此处必须是 offline
+#   network.mode = relay 时，可配 online（经前置机中转）
+
+mode: offline
+
+online:
+  heartbeat_interval_s: 30
+  model_source:
+    type: cloud            # cloud | registry
+  telemetry:
+    enabled: true
+    report_interval_s: 300
+    # 字段白名单：只上报聚合数字，绝不包含任何文本内容
+    include_fields:
+      - model
+      - tokens_in
+      - tokens_out
+      - latency_p99
+      - error_count
+    exclude_fields:
+      - prompt
+      - completion
+      - user_id
+      - patient_id
+
+offline:
+  model_source:
+    type: bundle
+    bundle_dir: /data/bundles
+  telemetry:
+    enabled: false
+  local_retention_days: 90

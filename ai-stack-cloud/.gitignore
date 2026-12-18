@@ -1,0 +1,9 @@
+.gomodcache/
+.gocache/
+*.test
+*.out
+server/pime-server
+server/pime-server-*
+*.db
+*.log
+.DS_Store

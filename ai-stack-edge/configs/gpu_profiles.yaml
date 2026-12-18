@@ -1,0 +1,87 @@
+# 卡型能力表。
+#
+# 关键点：卡型差异不只是显存，量化方式也不同。
+#   L4（Ada Lovelace）支持 FP8
+#   RTX 3090（Ampere）不支持 FP8，必须降到 INT8
+# 所以每张卡的 quantization 必须查表，不能用公式推算。
+#
+# role: cloud = 云端卡型；edge = 院端卡型
+# verified: 是否经过真机验证（false 时状态页会提示）
+
+profiles:
+  # ---- 云端卡型 ----
+  - match: {vendor: nvidia, model_regex: "H100"}
+    vram_gb: 80
+    features: {fp8: true, mig: true}
+    engine: {preferred: vllm}
+    defaults:
+      quantization: fp8
+      gpu_memory_utilization: 0.92
+      max_model_len: 131072
+      max_model_size_b: 141
+    role: cloud
+    verified: true
+
+  - match: {vendor: nvidia, model_regex: "A100"}
+    vram_gb: 80
+    features: {fp8: false, mig: true}
+    engine: {preferred: vllm}
+    defaults:
+      quantization: int8
+      gpu_memory_utilization: 0.92
+      max_model_len: 65536
+      max_model_size_b: 70
+    role: cloud
+    verified: true
+
+  # ---- 院端卡型 ----
+  - match: {vendor: nvidia, model_regex: "L4"}
+    vram_gb: 24
+    features: {fp8: true, mig: false}
+    engine: {preferred: vllm, fallback: sglang}
+    defaults:
+      quantization: fp8
+      gpu_memory_utilization: 0.90
+      max_model_len: 32768
+      max_model_size_b: 14
+    role: edge
+    verified: false
+    notes: "院端主力卡型；FP8 量化后 8B 模型余量充足"
+
+  - match: {vendor: nvidia, model_regex: "RTX 3090|RTX 4090"}
+    vram_gb: 24
+    features: {fp8: false, mig: false}
+    engine: {preferred: vllm, fallback: sglang}
+    defaults:
+      quantization: int8
+      gpu_memory_utilization: 0.92
+      max_model_len: 16384
+      max_model_size_b: 14
+    role: edge
+    verified: false
+    notes: "消费级卡，无 ECC，长时间高负载稳定性需实测"
+
+  - match: {vendor: nvidia, model_regex: "L40S|L40"}
+    vram_gb: 48
+    features: {fp8: true, mig: false}
+    engine: {preferred: vllm}
+    defaults:
+      quantization: fp8
+      gpu_memory_utilization: 0.90
+      max_model_len: 65536
+      max_model_size_b: 32
+    role: edge
+    verified: false
+
+  # ---- 信创路径：接口已留，待有测试机后验证 ----
+  - match: {vendor: ascend, model_regex: "910B|310P"}
+    vram_gb: 64
+    features: {fp8: false, mig: false}
+    engine: {preferred: mindie, fallback: ""}
+    defaults:
+      quantization: int8
+      gpu_memory_utilization: 0.90
+      max_model_len: 32768
+    role: edge
+    verified: false
+    notes: "昇腾不能跑 vLLM，必须换 MindIE；需 aarch64 构建；推理栈与 NVIDIA 完全不同"

@@ -1,0 +1,31 @@
+# 云端地址与网络形态。域名唯一来源，代码中禁止硬编码。
+# 换域名时只改本文件 endpoint + 替换 ca_cert_path 指向的证书，无需改代码或重新打包。
+
+cloud:
+  endpoint: https://dev-ai.internal.example.com
+  ca_cert_path: /etc/ai-stack/certs/cloud-ca.crt
+  timeout: 30s
+
+# 网络形态，四种之一：
+#   direct    可直连云端
+#   proxy     经医院代理出站（最常见）
+#   relay     经院内前置机中转（院端 GPU 机不联外）
+#   isolated  完全隔离（配合离线模式）
+network:
+  mode: isolated
+
+  # proxy 形态填写
+  proxy:
+    enabled: false
+    http: http://proxy.hospital.local:3128
+    https: http://proxy.hospital.local:3128
+    # 必须包含院内地址，否则院内服务调用也会走代理而失败
+    no_proxy: "localhost,127.0.0.1,*.hospital.local"
+    # username: ""
+    # password_file: /etc/ai-stack/proxy.pass
+
+  # relay 形态填写
+  relay:
+    enabled: false
+    url: http://relay.hospital.local:8443
+    token_file: /etc/ai-stack/relay.token

@@ -1,0 +1,8 @@
+# 租户标识。id 由云端签发，院端不可自行生成或修改。
+# 一院一凭证，泄露不影响其他院，支持单独吊销。
+
+tenant:
+  id: hospital-0000-template
+  name: 待填写院区
+  registration_token: "REPLACE_WITH_CLOUD_ISSUED_TOKEN"
+  credential_path: /etc/ai-stack/credentials.json
