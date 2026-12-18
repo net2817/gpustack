@@ -117,12 +117,19 @@ type Deps struct {
 	DeleteDeploymentAutoscale func(name string) error
 
 	// Deployment 对象（可选：未注入时对应端点回 501；模型 × 副本 × 后端参数，与模型解耦）
-	ListDeployments   func() (any, error)
-	CreateDeployment  func(raw []byte) (any, error)
+	ListDeployments  func() (any, error)
+	CreateDeployment func(raw []byte) (any, error)
 	// ApplyManifest F-D1-02 部署清单编排（raw=YAML 清单原文；返回计划与结果）
-	ApplyManifest func(raw []byte) (any, error)
-	DeleteDeployment  func(name string) error
-	ScaleDeployment   func(name string, replicas int) (any, error)
+	ApplyManifest    func(raw []byte) (any, error)
+	DeleteDeployment func(name string) error
+	ScaleDeployment  func(name string, replicas int) (any, error)
+	// F-D1-05 零停机滚动
+	RollingStart  func(name, newVersion string) (any, error)
+	RollingStatus func(name string) (any, error)
+	RollingAbort  func(name string) (any, error)
+	// F-D1-03 变体登记
+	RegisterVariant   func(body string) (any, error)
+	ListVariants      func(name string) (any, error)
 	RestartDeployment func(name string) (any, error)
 
 	// C08 发布单（可选：未注入时对应端点回 501）
@@ -552,6 +559,24 @@ func (c *Console) handleGet(w http.ResponseWriter, r *http.Request, key string) 
 		name := strings.TrimSuffix(strings.TrimPrefix(path, "deployments/"), "/autoscale")
 		v, err := c.deps.GetDeploymentAutoscale(name)
 		c.ok(w, key, "deployments.autoscale.get", v, err)
+	case strings.HasPrefix(path, "deployments/") && strings.HasSuffix(path, "/rolling"):
+		// F-D1-05 滚动状态查询
+		if c.deps.RollingStatus == nil {
+			errMsg(w, 501, "滚动升级未启用（server 未注入 deployment）")
+			return
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(path, "deployments/"), "/rolling")
+		v, err := c.deps.RollingStatus(name)
+		c.ok(w, key, "deployments.rolling.get", v, err)
+	case strings.HasPrefix(path, "models/") && strings.HasSuffix(path, "/variants"):
+		// F-D1-03 变体列表
+		if c.deps.ListVariants == nil {
+			errMsg(w, 501, "变体路由未启用（server 未注入 modelctl）")
+			return
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(path, "models/"), "/variants")
+		v, err := c.deps.ListVariants(name)
+		c.ok(w, key, "models.variants.get", v, err)
 	case strings.HasPrefix(path, "deployments/"):
 		if c.deps.ListDeployments == nil {
 			errMsg(w, 501, "Deployment 未启用（server 未注入 deployment）")
@@ -923,6 +948,35 @@ func (c *Console) handleMutate(w http.ResponseWriter, r *http.Request, key strin
 			body := readAll(r)
 			v, err := c.deps.SetDeploymentAutoscale(name, body)
 			c.mutJSON(w, r, key, "deployments.autoscale.set", "deployment="+name+" "+string(body), v, err)
+		case strings.HasSuffix(rest, "/rolling"):
+			// F-D1-05 零停机滚动升级
+			name := strings.TrimSuffix(rest, "/rolling")
+			if r.Method == http.MethodDelete {
+				if c.deps.RollingAbort == nil {
+					errMsg(w, 501, "滚动升级未启用（server 未注入 deployment）")
+					return
+				}
+				v, err := c.deps.RollingAbort(name)
+				c.mutJSON(w, r, key, "deployments.rolling.abort", "deployment="+name, v, err)
+				return
+			}
+			if c.deps.RollingStart == nil {
+				errMsg(w, 501, "滚动升级未启用（server 未注入 deployment）")
+				return
+			}
+			var body struct {
+				NewVersion string `json:"new_version"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				errMsg(w, 400, "body 应为 {new_version}: "+err.Error())
+				return
+			}
+			if body.NewVersion == "" {
+				errMsg(w, 400, "new_version 必填")
+				return
+			}
+			v, err := c.deps.RollingStart(name, body.NewVersion)
+			c.mutJSON(w, r, key, "deployments.rolling.start", "deployment="+name+" version="+body.NewVersion, v, err)
 		case strings.HasSuffix(rest, "/scale"):
 			if c.deps.ScaleDeployment == nil {
 				errMsg(w, 501, "Deployment 未启用（server 未注入 deployment）")

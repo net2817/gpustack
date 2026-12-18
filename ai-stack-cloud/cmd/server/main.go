@@ -33,21 +33,21 @@ import (
 	"ai-stack-cloud/internal/cloudgw"
 	"ai-stack-cloud/internal/console"
 	"ai-stack-cloud/internal/deployment"
+	"ai-stack-cloud/internal/drift"
 	"ai-stack-cloud/internal/engineadapter"
 	"ai-stack-cloud/internal/engines"
 	"ai-stack-cloud/internal/evals"
+	"ai-stack-cloud/internal/focus"
+	"ai-stack-cloud/internal/insight"
 	"ai-stack-cloud/internal/jobs"
 	"ai-stack-cloud/internal/launcher"
 	"ai-stack-cloud/internal/lora"
+	"ai-stack-cloud/internal/manifest"
 	"ai-stack-cloud/internal/modelctl"
 	"ai-stack-cloud/internal/monitor"
-	"ai-stack-cloud/internal/drift"
-	"ai-stack-cloud/internal/focus"
-	"ai-stack-cloud/internal/insight"
-	"ai-stack-cloud/internal/manifest"
 	"ai-stack-cloud/internal/node"
-	"ai-stack-cloud/internal/otelmap"
 	"ai-stack-cloud/internal/notify"
+	"ai-stack-cloud/internal/otelmap"
 	"ai-stack-cloud/internal/queue"
 	"ai-stack-cloud/internal/rbac"
 	"ai-stack-cloud/internal/relay"
@@ -563,7 +563,7 @@ func main() {
 			return res.PassRate, nil
 		}
 		log.Printf("发布评测门禁已启用（F-D1-04）：评测集=%s", evalDatasetPath)
-	}	// F-OB-03 评测-监控闭环（N2）：在线评测周期闭环（PIME_EVAL_LOOP_MODEL/HOURS/RATE 配置；
+	} // F-OB-03 评测-监控闭环（N2）：在线评测周期闭环（PIME_EVAL_LOOP_MODEL/HOURS/RATE 配置；
 	// model 空=关闭）——线上采样回流 → LLM-as-Judge → pass_rate 进 monitor 时序
 	started := startEvalLoop(evalLoopConfig{
 		Model:      envOr("PIME_EVAL_LOOP_MODEL", ""),
@@ -730,10 +730,10 @@ func main() {
 			return
 		}
 		var body struct {
-			ID         int64  `json:"id"`
+			ID         int64   `json:"id"`
 			ArmAPass   float64 `json:"arm_a_pass_rate"` // -1=无
 			ArmBPass   float64 `json:"arm_b_pass_rate"`
-			MinSamples int    `json:"min_samples"`
+			MinSamples int     `json:"min_samples"`
 		}
 		if json.NewDecoder(r.Body).Decode(&body) != nil || body.ID <= 0 {
 			http.Error(w, "body 应为 {id, arm_a_pass_rate?, arm_b_pass_rate?, min_samples?}", 400)
@@ -1403,6 +1403,62 @@ func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl
 			return depCtrl.Store.Get(name)
 		},
 		RestartDeployment: func(name string) (any, error) { return depCtrl.RestartDeployment(name) },
+		// F-D1-05 零停机滚动升级
+		RollingStart: func(name, newVersion string) (any, error) {
+			if err := depCtrl.RollingStart(name, newVersion); err != nil {
+				return nil, err
+			}
+			go func() { // 滚动推进循环：Step→Reconcile 交替直到 done（失败率门禁由 drift 规则兜底）
+				for i := 0; i < 200; i++ {
+					done, err := depCtrl.RollingStep(name)
+					if err != nil {
+						log.Printf("滚动 %s 步进失败: %v", name, err)
+						_ = depCtrl.AbortRolling(name)
+						return
+					}
+					_ = depCtrl.Reconcile()
+					if done {
+						return
+					}
+					time.Sleep(5 * time.Second)
+				}
+				log.Printf("滚动 %s 超时未完成，中止", name)
+				_ = depCtrl.AbortRolling(name)
+			}()
+			return depCtrl.Store.Get(name)
+		},
+		RollingStatus: func(name string) (any, error) {
+			return depCtrl.Store.Get(name)
+		},
+		RollingAbort: func(name string) (any, error) {
+			if err := depCtrl.AbortRolling(name); err != nil {
+				return nil, err
+			}
+			return depCtrl.Store.Get(name)
+		},
+		// F-D1-03 变体路由
+		RegisterVariant: func(body string) (any, error) {
+			var req struct {
+				Base    string `json:"base"`
+				Version string `json:"version"`
+				Variant string `json:"variant"`
+			}
+			if err := json.Unmarshal([]byte(body), &req); err != nil {
+				return nil, fmt.Errorf("body 应为 {base, version, variant}: %w", err)
+			}
+			if req.Base == "" || req.Version == "" || req.Variant == "" {
+				return nil, fmt.Errorf("base/version/variant 均必填")
+			}
+			return repo.RegisterVariant(req.Base, req.Version, req.Variant)
+		},
+		ListVariants: func(name string) (any, error) {
+			// 主版本 = 该模型最新 ready 非变体版本
+			bv, err := repo.BaseVersion(name)
+			if err != nil {
+				return nil, err
+			}
+			return repo.ListVariants(name, bv)
+		},
 		// C08 发布单：Run 前台阻塞（每步观察窗），HTTP 侧异步起 goroutine 返回 running
 		CreateRelease: func(route, newModel string, steps []release.Step, gates release.GateCfg) (any, error) {
 			return relOrch.Create(route, newModel, steps, gates)
@@ -1457,7 +1513,7 @@ func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl
 			}
 			return out, nil
 		},
-		GetJob:         func(id string) (any, error) { return mgr.Get(id) },
+		GetJob: func(id string) (any, error) { return mgr.Get(id) },
 		JobLogs: func(id, token string, tail int) (string, error) {
 			// F-T-03：环境日志默认 token 鉴权（授权失败 403；不泄漏任务存在性差异）
 			if err := mgr.Authorize(id, token); err != nil {

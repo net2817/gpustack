@@ -44,12 +44,12 @@ func ValidateVariant(variant string) error {
 
 // DerivedVariant 从主模型派生的变体导入元数据。
 type DerivedVariant struct {
-	Name    string  `json:"name"`              // 主模型名
-	Version string  `json:"version"`           // 变体名（int8 等）
-	Source  string  `json:"source"`            // 沿用主模型 source（量化产物发布到同源）
-	Engine  string  `json:"engine"`            // 同主模型
-	Bits    int     `json:"bits"`              // 变体位宽（估算与调度输入）
-	CtxLen  int     `json:"ctx_len,omitempty"` // 同主模型
+	Name    string `json:"name"`              // 主模型名
+	Version string `json:"version"`           // 变体名（int8 等）
+	Source  string `json:"source"`            // 沿用主模型 source（量化产物发布到同源）
+	Engine  string `json:"engine"`            // 同主模型
+	Bits    int    `json:"bits"`              // 变体位宽（估算与调度输入）
+	CtxLen  int    `json:"ctx_len,omitempty"` // 同主模型
 	// EstWeightsMB 估算权重显存（主模型 ParamsB × Bits/8；调度分算用同公式）
 	EstWeightsMB int64 `json:"est_weights_mb"`
 }

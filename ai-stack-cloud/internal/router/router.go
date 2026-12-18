@@ -35,6 +35,21 @@ type Selector struct {
 	lastTouch map[string]time.Time
 	// PD 分离开关：启用时 prefill 请求选 prefill 池、decode 选 decode 池
 	PDSeparation bool
+	// F-I-02 KV/前缀感知路由策略位（N3）：nil = 内置策略（sticky→prefix→lowest-load）。
+	// Policy 接管 Pick 决策（返回实例 ID 或 ErrNoPolicyDecision 交回内置）——
+	// 14 卡规模默认不启用；启用开关灰度可配（cloudgw 侧 PolicyEnabled）。
+	Policy Policy
+}
+
+// ErrNoPolicyDecision 策略不决策（交回内置链）。
+var ErrNoPolicyDecision = fmt.Errorf("policy no decision")
+
+// Policy 路由策略插槽（F-I-02）：实现返回目标实例 ID；返回 ErrNoPolicyDecision
+// 表示本策略放弃决策（内置链继续）。输入为候选快照（策略不得修改）。
+type Policy interface {
+	Name() string
+	// Pick 决策：sessionID/promptPrefix/wantRole 同内置语义；返回目标 ID。
+	Pick(sessionID, promptPrefix, wantRole string, cands []*Instance) (string, error)
 }
 
 // New 创建路由器。
@@ -87,6 +102,18 @@ func (s *Selector) reindex() {
 func (s *Selector) Pick(sessionID, promptPrefix, wantRole string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// 0. 策略插槽（F-I-02）：注册的策略先决策，放弃（ErrNoPolicyDecision）走内置链
+	if s.Policy != nil {
+		cands := s.candidates(wantRole)
+		if id, err := s.Policy.Pick(sessionID, promptPrefix, wantRole, cands); err == nil {
+			if in := s.byID(id); in != nil && in.Healthy {
+				s.bind(sessionID, id)
+				return id, nil
+			}
+		}
+		// 策略失败/放弃 → 内置链（不中断服务）
+	}
 
 	// 1. 会话亲和：sticky 命中且健康 → 直接返回（多轮对话天然命中缓存）
 	if sessionID != "" {

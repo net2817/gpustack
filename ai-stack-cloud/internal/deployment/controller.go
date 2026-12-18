@@ -178,7 +178,9 @@ func (c *Controller) reconcileOne(d *Deployment) error {
 	}
 
 	// 1) 缩容：active > desired → 终止序号最大的多余副本
-	if len(active) > desired {
+	// （F-D1-05 滚动中豁免：追加的新版本副本 Index>=OldDesired 由 RollingStep 管理，
+	//   Reconcile 缩容会把它们当多余杀掉，导致滚动永远无法推进）
+	if len(active) > desired && d.Rolling == nil {
 		// 按 Index 降序，终止多余的
 		for i := len(active) - 1; i >= 0 && len(active) > desired; i-- {
 			if active[i].Index >= desired {
@@ -254,11 +256,14 @@ func (c *Controller) reconcileOne(d *Deployment) error {
 	}
 
 	// 3) 扩容：缺的副本号（0..desired-1）逐个调度 + 拉起
+	// （F-D1-05 滚动中豁免：追加副本由 RollingStep 管，Reconcile 扩容会把刚摘掉的
+	//   旧副本号立即重新拉起，导致滚动永远摘不干净）
+	skipScaleUp := d.Rolling != nil
 	existing := map[int]bool{}
 	for _, r := range active {
 		existing[r.Index] = true
 	}
-	for idx := 0; idx < desired; idx++ {
+	for idx := 0; !skipScaleUp && idx < desired; idx++ {
 		if existing[idx] {
 			continue
 		}
@@ -348,6 +353,21 @@ func (c *Controller) scheduleAndStart(d *Deployment, idx int) (Replica, string) 
 		}
 		shape = sched.ModelShape{ParamsB: m.ParamsB, Bits: m.Bits, CtxLen: m.CtxLen}
 		modelPath = filepath.Join(c.Repo.PoolDir, sp.Model, sp.Version)
+		// F-D1-03 变体部署：version 是变体名（int8/fp8/awq...）时，变体行是登记记录
+		// （无独立权重目录），权重加载用主版本目录；显存按变体 Bits 分算（shape.Bits 已是变体值）；
+		// vLLM 在线量化变体自动追加 --quantization（预量化型变体 int4/fp4 无引擎参数，跳过）。
+		if modelctl.IsVariantVersion(sp.Version) {
+			// 主版本：找该模型非变体的最新 ready 版本目录
+			baseVer, err := c.Repo.BaseVersion(sp.Model)
+			if err != nil {
+				return Replica{}, fmt.Sprintf("变体 %s@%s 的主版本不存在: %v", sp.Model, sp.Version, err)
+			}
+			modelPath = filepath.Join(c.Repo.PoolDir, sp.Model, baseVer)
+			if q := modelctl.QuantizationArg(sp.Version); q != "" {
+				rs2 := sp.ExtraArgs
+				sp.ExtraArgs = append(rs2, "--quantization", q)
+			}
+		}
 		if engine == "" || engine == "vllm" && m.Engine != "" {
 			if sp.Engine == "" || sp.Engine == "vllm" {
 				engine = m.Engine

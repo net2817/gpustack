@@ -55,7 +55,7 @@ const (
 type Spec struct {
 	Name           string            `json:"name"`                       // 部署名（= 网关路由名 / served-model-name）
 	Model          string            `json:"model"`                      // 模型名（modelctl）
-	Version        string            `json:"version"`                    // 模型版本
+	Version        string            `json:"version"`                    // 模型版本（变体名 int8/fp8/awq... = 变体部署，F-D1-03）
 	Engine         string            `json:"engine,omitempty"`           // vllm / sglang / llamacpp（空=模型元数据 engine，再空=vllm）
 	Image          string            `json:"image,omitempty"`            // 覆盖引擎默认镜像（可选）
 	Replicas       int               `json:"replicas"`                   // 期望副本数（0 = 缩到 0 / stopped）
@@ -64,8 +64,8 @@ type Spec struct {
 	GpuMemUtil     float64           `json:"gpu_mem_util,omitempty"`     // vLLM --gpu-memory-utilization（0 = 引擎默认）
 	ExtraArgs      []string          `json:"extra_args,omitempty"`       // 追加后端参数
 	Labels         map[string]string `json:"labels,omitempty"`           // 调度约束（节点标签）
-	MaxRestarts   int               `json:"max_restarts,omitempty"`      // 单副本最大重启次数（默认 3）
-	StartTimeoutS int               `json:"start_timeout_s,omitempty"`   // 启动健康检查窗口秒（默认 300；慢节点/大模型冷启动调大）
+	MaxRestarts    int               `json:"max_restarts,omitempty"`     // 单副本最大重启次数（默认 3）
+	StartTimeoutS  int               `json:"start_timeout_s,omitempty"`  // 启动健康检查窗口秒（默认 300；慢节点/大模型冷启动调大）
 }
 
 // Replica 副本（一个实际运行的引擎实例）。
@@ -87,21 +87,102 @@ type Replica struct {
 
 // Deployment 部署对象（对外视图）。
 type Deployment struct {
-	ID        int64     `json:"id"`
-	Spec      Spec      `json:"spec"`
-	Status    string    `json:"status"`
-	Message   string    `json:"message,omitempty"`
-	Desired   int       `json:"desired_replicas"`
-	Ready     int       `json:"ready_replicas"`
-	CreatedAt string    `json:"created_at"`
-	UpdatedAt string    `json:"updated_at"`
-	Replicas  []Replica `json:"replicas"`
+	ID        int64         `json:"id"`
+	Spec      Spec          `json:"spec"`
+	Status    string        `json:"status"`
+	Message   string        `json:"message,omitempty"`
+	Desired   int           `json:"desired_replicas"`
+	Ready     int           `json:"ready_replicas"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
+	Replicas  []Replica     `json:"replicas"`
+	Rolling   *RollingState `json:"rolling,omitempty"` // F-D1-05 滚动升级进行中状态（nil=无）
+}
+
+// RollingState 滚动升级状态（F-D1-05）。
+type RollingState struct {
+	OldVersion string `json:"old_version"`
+	NewVersion string `json:"new_version"`
+	OldDesired int    `json:"old_desired"` // 旧副本 Index 上界（0..OldDesired-1 是旧副本）
 }
 
 // Store 部署存储（SQLite；复用主库）。
 type Store struct {
 	DB    *sql.DB
 	NowFn func() time.Time
+}
+
+// StartRolling 记录滚动开始（旧版本、新版本、旧副本数上界）。
+func (s *Store) StartRolling(name, oldVer, newVer string) error {
+	d, err := s.Get(name)
+	if err != nil {
+		return err
+	}
+	rs := &RollingState{OldVersion: oldVer, NewVersion: newVer, OldDesired: d.Spec.Replicas}
+	b, _ := json.Marshal(rs)
+	return s.setCol(name, "rolling_state", string(b))
+}
+
+// FinishRolling 滚动收尾：Spec.Version 换新、副本号重排（0..N-1）、清 rolling_state。
+func (s *Store) FinishRolling(name, newVer string) error {
+	d, err := s.Get(name)
+	if err != nil {
+		return err
+	}
+	// 副本号重排：保留 running 副本，按原顺序重编 0..N-1
+	kept := make([]Replica, 0, len(d.Replicas))
+	for _, rep := range d.Replicas {
+		if rep.Status == ReplicaRunning {
+			kept = append(kept, rep)
+		}
+	}
+	for i := range kept {
+		kept[i].Index = i
+		kept[i].UpdatedAt = s.now()
+		if _, err := s.UpsertReplica(kept[i]); err != nil {
+			return err
+		}
+	}
+	if _, err := s.DB.Exec(`UPDATE deployments SET rolling_state='', updated_at=? WHERE name=?`,
+		s.now(), name); err != nil {
+		return err
+	}
+	return s.updateSpecVersion(name, newVer)
+}
+
+// AbortRolling 清 rolling_state（追加副本已由 Controller 删）。
+func (s *Store) AbortRolling(name string) error {
+	return s.setCol(name, "rolling_state", "")
+}
+
+func (s *Store) setCol(name, col, val string) error {
+	// 列名固定白名单（防注入），当前仅 rolling_state
+	if col != "rolling_state" {
+		return fmt.Errorf("未知列 %s", col)
+	}
+	_, err := s.DB.Exec(`UPDATE deployments SET `+col+`=?, updated_at=? WHERE name=?`,
+		val, s.now(), name)
+	return err
+}
+
+func (s *Store) updateSpecVersion(name, ver string) error {
+	d, err := s.Get(name)
+	if err != nil {
+		return err
+	}
+	d.Spec.Version = ver
+	return s.UpdateSpec(d.Spec)
+}
+
+// UpdateSpec 更新部署 Spec（滚动收尾换版本）。
+func (s *Store) UpdateSpec(sp Spec) error {
+	b, err := json.Marshal(sp)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.Exec(`UPDATE deployments SET spec=?, updated_at=? WHERE name=?`,
+		string(b), s.now(), sp.Name)
+	return err
 }
 
 // NewStore 建表（幂等）。
@@ -159,6 +240,32 @@ CREATE TABLE IF NOT EXISTS deployment_replicas (
 	UNIQUE(deployment, replica_idx)
 );`); err != nil {
 		return nil, err
+	}
+	// F-D1-05 滚动状态列（幂等迁移：旧库无此列）
+	var cols []string
+	crows, err := db.Query(`PRAGMA table_info(deployments)`)
+	if err == nil {
+		for crows.Next() {
+			var cid int
+			var name, ctype string
+			var notnull, pk int
+			var dflt any
+			if crows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+				cols = append(cols, name)
+			}
+		}
+		crows.Close()
+	}
+	hasRolling := false
+	for _, c := range cols {
+		if c == "rolling_state" {
+			hasRolling = true
+		}
+	}
+	if !hasRolling {
+		if _, err := db.Exec(`ALTER TABLE deployments ADD COLUMN rolling_state TEXT NOT NULL DEFAULT ''`); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -258,6 +365,14 @@ func (s *Store) Get(name string) (*Deployment, error) {
 		return nil, err
 	}
 	d.Replicas = rs
+	// F-D1-05：滚动状态（旧库无列时忽略错误）
+	var rsJSON string
+	if err := s.DB.QueryRow(`SELECT rolling_state FROM deployments WHERE name=?`, name).Scan(&rsJSON); err == nil && rsJSON != "" {
+		st := &RollingState{}
+		if json.Unmarshal([]byte(rsJSON), st) == nil && st.OldVersion != "" {
+			d.Rolling = st
+		}
+	}
 	for _, r := range rs {
 		if r.Status == ReplicaRunning {
 			d.Ready++
@@ -268,6 +383,24 @@ func (s *Store) Get(name string) (*Deployment, error) {
 
 // List 全部部署（按 id 倒序）。
 func (s *Store) List() ([]*Deployment, error) {
+	ds, err := s.listBase()
+	if err != nil {
+		return nil, err
+	}
+	// F-D1-05：补滚动状态（List 的基础查询不含 rolling_state 列）
+	for _, d := range ds {
+		var rsJSON string
+		if err := s.DB.QueryRow(`SELECT rolling_state FROM deployments WHERE name=?`, d.Spec.Name).Scan(&rsJSON); err == nil && rsJSON != "" {
+			st := &RollingState{}
+			if json.Unmarshal([]byte(rsJSON), st) == nil && st.OldVersion != "" {
+				d.Rolling = st
+			}
+		}
+	}
+	return ds, nil
+}
+
+func (s *Store) listBase() ([]*Deployment, error) {
 	rows, err := s.DB.Query(`SELECT id, name, spec, status, message, created_at, updated_at FROM deployments ORDER BY id DESC`)
 	if err != nil {
 		return nil, err

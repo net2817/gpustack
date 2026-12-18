@@ -478,3 +478,81 @@ func TestEvalGate_DisabledByDefault(t *testing.T) {
 		t.Fatalf("MinPassRate=0 不应调 hook: %d", called)
 	}
 }
+
+// F-D1-04 评测门禁：MinPassRate>0 + EvalHook 注入时，canary 第一步前自动跑评测，
+// pass_rate 低于阈值 → 不推任何流量、直接回滚（rolled_back）。
+func TestRun_EvalGateBlocksPromotion(t *testing.T) {
+	o, weights := newOrch(t, &fakeObserver{samples: 50, p99: 80, errPct: 0})
+	o.EvalHook = func(route, newModel string) (float64, error) { return 40.0, nil } // 低于 60
+	r, err := o.Create("qwen-route", "qwen@v2", []Step{{Weight: 5, ObserveS: 1}, {Weight: 100, ObserveS: 1}},
+		GateCfg{P99Ms: 3000, ErrorRate: 0.05, MinSamples: 5, MinPassRate: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := o.Run(r.ID)
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if done.Status != StatusRolledBack {
+		t.Errorf("终态应 rolled_back，得到 %s（%s）", done.Status, done.FailReason)
+	}
+	// 评测门禁在推流量之前 → 权重序列只应含回滚复位（newW=0），无任何晋升步进
+	w := weights()
+	for _, c := range w {
+		if strings.HasSuffix(c, "0:100") {
+			continue // 回滚复位调用
+		}
+		t.Errorf("评测门禁失败不应有晋升权重调用: %v", w)
+	}
+	if len(w) > 1 {
+		t.Errorf("权重调用应仅 1 次（回滚复位），得到 %d: %v", len(w), w)
+	}
+	if !strings.Contains(done.FailReason, "评测门禁失败") {
+		t.Errorf("失败原因应含评测门禁: %s", done.FailReason)
+	}
+}
+
+// 对照：pass_rate 达标 → 正常晋升（评测门禁不误伤）
+func TestRun_EvalGatePass(t *testing.T) {
+	o, weights := newOrch(t, &fakeObserver{samples: 50, p99: 80, errPct: 0})
+	o.EvalHook = func(route, newModel string) (float64, error) { return 85.0, nil }
+	r, err := o.Create("qwen-route", "qwen@v2", []Step{{Weight: 5, ObserveS: 1}, {Weight: 100, ObserveS: 1}},
+		GateCfg{P99Ms: 3000, ErrorRate: 0.05, MinSamples: 5, MinPassRate: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := o.Run(r.ID)
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if done.Status != StatusDone {
+		t.Errorf("pass_rate 85 ≥ 60 应正常 done，得到 %s（%s）", done.Status, done.FailReason)
+	}
+	if w := weights(); len(w) != 3 {
+		t.Errorf("应正常步进 3 次权重，得到 %v", w)
+	}
+}
+
+// EvalHook 报错 → 门禁按失败处理（回滚而非跳过）
+func TestRun_EvalHookError(t *testing.T) {
+	o, weights := newOrch(t, &fakeObserver{samples: 50, p99: 80, errPct: 0})
+	o.EvalHook = func(route, newModel string) (float64, error) { return 0, errFake{} }
+	r, err := o.Create("qwen-route", "qwen@v2", []Step{{Weight: 5, ObserveS: 1}, {Weight: 100, ObserveS: 1}},
+		GateCfg{P99Ms: 3000, ErrorRate: 0.05, MinSamples: 5, MinPassRate: 60})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := o.Run(r.ID)
+	if err != nil {
+		t.Fatalf("执行失败: %v", err)
+	}
+	if done.Status != StatusRolledBack {
+		t.Errorf("EvalHook 报错应回滚，得到 %s", done.Status)
+	}
+	// 权重调用只应含回滚复位（0:100）
+	for _, c := range weights() {
+		if !strings.HasSuffix(c, "0:100") {
+			t.Errorf("评测异常不应有晋升调用: %v", weights())
+		}
+	}
+}

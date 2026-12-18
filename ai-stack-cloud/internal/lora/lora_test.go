@@ -92,6 +92,14 @@ func TestRegisterValidation(t *testing.T) {
 	if _, err := r.Register(base[0]); err == nil || !strings.Contains(err.Error(), "已存在") {
 		t.Errorf("重复注册应拒绝: %v", err)
 	}
+	// prefetch goroutine 在写 TempDir/pool——等终态收敛，避免 TempDir cleanup 竞态（-race 偶发）
+	for i := 0; i < 50; i++ {
+		m, err := r.Get("med", "v1")
+		if err == nil && (m.Status == StatusReady || m.Status == StatusFailed) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func TestFetchLifecycle(t *testing.T) {

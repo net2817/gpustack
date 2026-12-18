@@ -53,9 +53,9 @@ type Release struct {
 
 // GateCfg 门禁配置。
 type GateCfg struct {
-	P99Ms       float64 `json:"p99_ms"`       // 0 = 不判
-	ErrorRate   float64 `json:"error_rate"`   // 0 = 不判
-	MinSamples  int64   `json:"min_samples"`  // 0 = 不判
+	P99Ms       float64 `json:"p99_ms"`        // 0 = 不判
+	ErrorRate   float64 `json:"error_rate"`    // 0 = 不判
+	MinSamples  int64   `json:"min_samples"`   // 0 = 不判
 	MinPassRate float64 `json:"min_pass_rate"` // F-D1-04 评测门禁：0 = 不判；canary 步进前跑评测集，pass_rate 低于阈值自动 abort（百分比 0-100）
 }
 
