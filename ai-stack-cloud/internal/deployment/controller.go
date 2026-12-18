@@ -30,6 +30,7 @@ type RouteTarget struct {
 	Model  string `json:"model"`
 	Weight int    `json:"weight"`
 	URL    string `json:"url"`
+	Role   string `json:"role,omitempty"` // F-I-03：prefill/decode（空=默认池）
 }
 
 // ReplicaSpec 副本拉起参数（ReplicaLauncher 输入）。
@@ -328,7 +329,7 @@ func (c *Controller) reconcileOne(d *Deployment) error {
 	targets := make([]RouteTarget, 0, running)
 	for _, r := range active {
 		if r.Status == ReplicaRunning && r.Endpoint != "" {
-			targets = append(targets, RouteTarget{Model: name, Weight: 100, URL: r.Endpoint})
+			targets = append(targets, RouteTarget{Model: name, Weight: 100, URL: r.Endpoint, Role: d.Spec.Role})
 		}
 	}
 	c.syncRoute(name, targets)

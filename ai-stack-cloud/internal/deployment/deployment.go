@@ -64,8 +64,12 @@ type Spec struct {
 	GpuMemUtil     float64           `json:"gpu_mem_util,omitempty"`     // vLLM --gpu-memory-utilization（0 = 引擎默认）
 	ExtraArgs      []string          `json:"extra_args,omitempty"`       // 追加后端参数
 	Labels         map[string]string `json:"labels,omitempty"`           // 调度约束（节点标签）
-	MaxRestarts    int               `json:"max_restarts,omitempty"`     // 单副本最大重启次数（默认 3）
-	StartTimeoutS  int               `json:"start_timeout_s,omitempty"`  // 启动健康检查窗口秒（默认 300；慢节点/大模型冷启动调大）
+	// Role P/D 分离角色（F-I-03）：空=默认池 / prefill / decode。清单 deploy.role
+	// 与 console 部署体均可声明；Controller.SetRoute 下发 targets 时携带 role，
+	// 网关 pickTargetRole 按 X-PIME-Role 池过滤。默认关闭：空 Role 行为零变化。
+	Role          string `json:"role,omitempty"`
+	MaxRestarts   int    `json:"max_restarts,omitempty"`    // 单副本最大重启次数（默认 3）
+	StartTimeoutS int    `json:"start_timeout_s,omitempty"` // 启动健康检查窗口秒（默认 300；慢节点/大模型冷启动调大）
 }
 
 // Replica 副本（一个实际运行的引擎实例）。

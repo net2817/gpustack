@@ -63,6 +63,12 @@ type Manifest struct {
 		MaxRestarts   int      `yaml:"max_restarts,omitempty"`
 		StartTimeoutS int      `yaml:"start_timeout_s,omitempty"` // 启动健康检查窗口秒（慢节点/大模型冷启动调大）
 		Labels         map[string]string `yaml:"labels,omitempty"`
+		// Role P/D 分离角色（F-I-03）：空=默认池 / prefill / decode。
+		// 清单声明角色 → Deployment 名即角色池成员（路由 targets 经 SetRouteTargets
+		// 带 role 下发，网关按 X-PIME-Role 池过滤）。验证口径（v5.2.3）：
+		// 单卡 3090 亦可演示（prefill/decode 两清单同卡部署，池语义正确性成立；
+		// 性能收益需 2 卡）。
+		Role string `yaml:"role,omitempty"`
 	} `yaml:"deploy"`
 	// Autoscale 内联扩缩容策略（可选；结构与 deployment.AutoscalePolicy 对齐）
 	Autoscale *struct {
@@ -102,6 +108,9 @@ func Parse(raw []byte) (*Manifest, error) {
 	}
 	if m.Model.Source != "" && !strings.Contains(m.Model.Source, "://") {
 		return nil, fmt.Errorf("model.source 必须带 scheme（hf:// ms:// s3:// file://），收到 %q", m.Model.Source)
+	}
+	if r := strings.ToLower(strings.TrimSpace(m.Deploy.Role)); r != "" && r != "prefill" && r != "decode" {
+		return nil, fmt.Errorf("deploy.role 只支持 prefill/decode（空=默认池），收到 %q", m.Deploy.Role)
 	}
 	// autoscale 段原始字节透传（结构校验归 deployment.SetAutoscale 语义）
 	if idx := indexAutoscale(raw); idx >= 0 {
@@ -177,8 +186,8 @@ func (m *Manifest) BuildPlan(ex Executor) (*Plan, error) {
 	if m.needsAutoscale() {
 		p.Steps = append(p.Steps, "set-autoscale")
 	}
-	p.AuditMsg = fmt.Sprintf("manifest.apply name=%s model=%s@%s engine=%s replicas=%d source=%s",
-		m.Metadata.Name, m.Model.Name, m.Model.Version, m.Model.Engine, m.Deploy.Replicas, m.Model.Source)
+	p.AuditMsg = fmt.Sprintf("manifest.apply name=%s model=%s@%s engine=%s replicas=%d source=%s role=%s",
+		m.Metadata.Name, m.Model.Name, m.Model.Version, m.Model.Engine, m.Deploy.Replicas, m.Model.Source, m.Deploy.Role)
 	return p, nil
 }
 
@@ -239,6 +248,9 @@ func (m *Manifest) Apply(ex Executor) (*Plan, error) {
 			}
 			if len(m.Deploy.Labels) > 0 {
 				dep["labels"] = m.Deploy.Labels
+			}
+			if r := strings.ToLower(strings.TrimSpace(m.Deploy.Role)); r != "" {
+				dep["role"] = r
 			}
 			raw, _ := jsonMarshal(dep)
 			if err := ex.CreateDeployment(raw); err != nil {

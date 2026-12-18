@@ -567,7 +567,7 @@ func main() {
 			}
 			ts := make([]cloudgw.Target, 0, len(targets))
 			for _, t := range targets {
-				ts = append(ts, cloudgw.Target{Model: t.Model, Weight: t.Weight, URL: t.URL})
+				ts = append(ts, cloudgw.Target{Model: t.Model, Weight: t.Weight, URL: t.URL, Role: t.Role})
 			}
 			return gwHotRef.gw.SetRouteTargets(route, ts)
 		},
