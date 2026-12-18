@@ -56,7 +56,7 @@ func TestRenderCommand(t *testing.T) {
 // 模板创建 sweep：med-small 36 组全展开、command 用模板默认。
 func TestCreateWithTemplate(t *testing.T) {
 	s := newStore(t)
-	sw, err := s.Create(SweepSpecYAML{
+	sw, err := s.Create(SweepSpecYAML{Image: "test-image",
 		Name: "med-sweep", Project: "p1", BaseModel: "qwen@v1", Dataset: "med-qa@v2",
 		Template: "med-small",
 	})
@@ -86,7 +86,7 @@ func TestCreateWithTemplate(t *testing.T) {
 // 自定义 grid sweep + UpdateTrial 生命周期 + 全终态自动 done。
 func TestCreateGridAndLifecycle(t *testing.T) {
 	s := newStore(t)
-	sw, err := s.Create(SweepSpecYAML{
+	sw, err := s.Create(SweepSpecYAML{Image: "test-image",
 		Name: "g1", Project: "p", BaseModel: "m@v1",
 		Grid:    map[string][]string{"lr": {"1e-4", "2e-4"}, "rank": {"8", "16"}},
 		Command: "train --lr {lr} --rank {rank}",
@@ -134,7 +134,7 @@ func TestCreateGridAndLifecycle(t *testing.T) {
 // 全失败 sweep：无 Best + Note。
 func TestReportAllFailed(t *testing.T) {
 	s := newStore(t)
-	sw, _ := s.Create(SweepSpecYAML{Name: "f", Project: "p", BaseModel: "m@v1", Grid: map[string][]string{"lr": {"1e-4"}}})
+	sw, _ := s.Create(SweepSpecYAML{Image: "test-image",Name: "f", Project: "p", BaseModel: "m@v1", Grid: map[string][]string{"lr": {"1e-4"}}})
 	_ = s.UpdateTrial(sw.ID, 0, TrialSpec{Status: "failed"})
 	sw2, _ := s.Get(sw.ID)
 	rep := BuildReport(sw2)
@@ -146,13 +146,13 @@ func TestReportAllFailed(t *testing.T) {
 // 校验：非法 backend、超界 trials、无搜索空间、未知模板。
 func TestCreateValidations(t *testing.T) {
 	s := newStore(t)
-	if _, err := s.Create(SweepSpecYAML{Name: "x", Project: "p", BaseModel: "m", Backend: "hyperband"}); err == nil {
+	if _, err := s.Create(SweepSpecYAML{Image: "test-image",Name: "x", Project: "p", BaseModel: "m", Backend: "hyperband"}); err == nil {
 		t.Fatal("非法 backend 应拒绝")
 	}
-	if _, err := s.Create(SweepSpecYAML{Name: "x", Project: "p", BaseModel: "m"}); err == nil {
+	if _, err := s.Create(SweepSpecYAML{Image: "test-image",Name: "x", Project: "p", BaseModel: "m"}); err == nil {
 		t.Fatal("无 template/grid 应拒绝")
 	}
-	if _, err := s.Create(SweepSpecYAML{Name: "x", Project: "p", BaseModel: "m", Template: "unknown-tpl"}); err == nil {
+	if _, err := s.Create(SweepSpecYAML{Image: "test-image",Name: "x", Project: "p", BaseModel: "m", Template: "unknown-tpl"}); err == nil {
 		t.Fatal("未知模板应拒绝")
 	}
 	// 65 组超界
@@ -160,7 +160,7 @@ func TestCreateValidations(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		big[string(rune('a'+i))] = []string{"1", "2", "3"} // 3^7=2187 > 64
 	}
-	if _, err := s.Create(SweepSpecYAML{Name: "x", Project: "p", BaseModel: "m", Grid: big}); err == nil {
+	if _, err := s.Create(SweepSpecYAML{Image: "test-image",Name: "x", Project: "p", BaseModel: "m", Grid: big}); err == nil {
 		t.Fatal("超 64 组应拒绝")
 	}
 }

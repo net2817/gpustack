@@ -35,6 +35,7 @@ type Span struct {
 	Project   string  `json:"project"`              // 归属项目
 	SessionID string  `json:"session_id,omitempty"` // F-I-04 会话标识（X-PIME-Session 头 / 请求体 user；空=无会话语义）
 	Org       string  `json:"org,omitempty"`        // 归因组织（gateway_keys.org 快照；'' = 无组织归因）
+	User      string  `json:"user,omitempty"`       // 归因用户（gateway_keys.user 快照；成本明细 user 维度）
 	Turn      int64   `json:"turn,omitempty"`       // 会话内轮次（同 session 第 N 个请求，Store 落库时计数）
 	Status    int     `json:"status"`               // HTTP 状态
 	Stream    bool    `json:"stream"`               // 是否流式
@@ -111,7 +112,8 @@ func NewStore(db *sql.DB, sampleRate float64) (*Store, error) {
 		err_code TEXT NOT NULL DEFAULT '',
 		session_id TEXT NOT NULL DEFAULT '',
 		turn INTEGER NOT NULL DEFAULT 0,
-		org TEXT NOT NULL DEFAULT ''
+		org TEXT NOT NULL DEFAULT '',
+		user TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_traces_route_ts ON request_traces(route, ts);
 	CREATE INDEX IF NOT EXISTS idx_traces_model_ts ON request_traces(model, ts);`); err != nil {
@@ -122,6 +124,7 @@ func NewStore(db *sql.DB, sampleRate float64) (*Store, error) {
 		`ALTER TABLE request_traces ADD COLUMN session_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE request_traces ADD COLUMN turn INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE request_traces ADD COLUMN org TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE request_traces ADD COLUMN user TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_traces_session_ts ON request_traces(session_id, ts)`,
 	} {
 		if _, err := db.Exec(ddl); err != nil && !strings.Contains(err.Error(), "duplicate column") &&
@@ -176,8 +179,8 @@ func (s *Store) Flush() error {
 	}
 	stmt, err := tx.Prepare(`INSERT INTO request_traces
 		(trace_id,ts,route,model,key_id,project,status,stream,ttft_ms,prefill_ms,decode_ms,total_ms,
-		 prompt_tokens,completion_tokens,cached_tokens,estimated,err_code,session_id,turn,org)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		 prompt_tokens,completion_tokens,cached_tokens,estimated,err_code,session_id,turn,org,user)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -204,7 +207,7 @@ func (s *Store) Flush() error {
 		}
 		if _, err := stmt.Exec(sp.TraceID, sp.TS, sp.Route, sp.Model, sp.KeyID, sp.Project,
 			sp.Status, streamInt, sp.TTFTMs, sp.PrefillMs, sp.DecodeMs, sp.TotalMs,
-			sp.PromptTok, sp.CompTok, sp.CachedTok, estInt, sp.ErrCode, sp.SessionID, turn, sp.Org); err != nil {
+			sp.PromptTok, sp.CompTok, sp.CachedTok, estInt, sp.ErrCode, sp.SessionID, turn, sp.Org, sp.User); err != nil {
 			_ = tx.Rollback()
 			return err
 		}

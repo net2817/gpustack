@@ -58,6 +58,20 @@ CREATE INDEX IF NOT EXISTS idx_mud_org_date ON model_usage_daily(org_name, date)
 	if err != nil {
 		return nil, err
 	}
+	// project 维度列（用量分摊到项目；幂等迁移——旧行为兼容：增量路径对旧 UNIQUE 冲突退化合并）
+	var colProj string
+	_ = db.QueryRow(`SELECT name FROM pragma_table_info('model_usage_daily') WHERE name='project'`).Scan(&colProj)
+	if colProj == "" {
+		for _, ddl := range []string{
+			`ALTER TABLE model_usage_daily ADD COLUMN project TEXT NOT NULL DEFAULT ''`,
+			`CREATE INDEX IF NOT EXISTS idx_mud_project_date ON model_usage_daily(project, date)`,
+		} {
+			if _, err := db.Exec(ddl); err != nil &&
+				!strings.Contains(err.Error(), "duplicate") && !strings.Contains(err.Error(), "exists") {
+				return nil, err
+			}
+		}
+	}
 	_, err = db.Exec(`
 CREATE TABLE IF NOT EXISTS org_members (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,6 +107,7 @@ type DailyRow struct {
 	Key              string  `json:"api_key,omitempty"`
 	Route            string  `json:"route,omitempty"`
 	Model            string  `json:"model,omitempty"`
+	Project          string  `json:"project,omitempty"`
 	PromptTokens     int64   `json:"prompt_tokens"`
 	CachedTokens     int64   `json:"cached_tokens"`
 	CompletionTokens int64   `json:"completion_tokens"`
@@ -108,6 +123,7 @@ type QueryParams struct {
 	Org     string // 组织过滤
 	User    string
 	Key     string
+	Project string
 	GroupBy string // date | user | api_key | route | model | organization
 	Scope   string // self（限 user）/ all（限 org 或平台）
 	Limit   int
@@ -127,10 +143,12 @@ func (s *Store) Query(p QueryParams) ([]*DailyRow, error) {
 		dim = "route"
 	case "model":
 		dim = "model"
+	case "project":
+		dim = "project"
 	case "organization", "org":
 		dim = "org_name"
 	default:
-		return nil, fmt.Errorf("group_by 须为 date/user/api_key/route/model/organization")
+		return nil, fmt.Errorf("group_by 须为 date/user/api_key/route/model/project/organization")
 	}
 	dims := []string{dim}
 	if dim != "date" {
@@ -158,6 +176,10 @@ func (s *Store) Query(p QueryParams) ([]*DailyRow, error) {
 	if p.Key != "" {
 		where = append(where, "key_name = ?")
 		args = append(args, p.Key)
+	}
+	if p.Project != "" {
+		where = append(where, "project = ?")
+		args = append(args, p.Project)
 	}
 	limit := p.Limit
 	if limit <= 0 {
@@ -206,6 +228,8 @@ func (s *Store) Query(p QueryParams) ([]*DailyRow, error) {
 				r.Model = v
 			case "org_name":
 				r.Org = v
+			case "project":
+				r.Project = v
 			}
 		}
 		out = append(out, r)
@@ -221,15 +245,16 @@ func (s *Store) Rebuild() (int64, error) {
 		return 0, err
 	}
 	res, err := s.DB.Exec(`
-INSERT INTO model_usage_daily (date, org_name, user_name, key_name, route, model,
+INSERT INTO model_usage_daily (date, org_name, user_name, key_name, route, model, project,
 	prompt_tokens, cached_tokens, completion_tokens, request_count, error_count,
 	estimated_cost_usd, updated_at)
 SELECT substr(ts, 1, 10),
 	COALESCE(org, ''),
-	key_id,
+	COALESCE(NULLIF(user, ''), key_id),
 	key_id,
 	route,
 	model,
+	COALESCE(project, ''),
 	SUM(CASE WHEN status < 400 THEN prompt_tokens ELSE 0 END),
 	SUM(CASE WHEN status < 400 THEN cached_tokens ELSE 0 END),
 	SUM(CASE WHEN status < 400 THEN completion_tokens ELSE 0 END),
@@ -238,7 +263,7 @@ SELECT substr(ts, 1, 10),
 	SUM(CASE WHEN status < 400 THEN estimated ELSE 0 END),
 	?
 	FROM request_traces
-	GROUP BY substr(ts, 1, 10), COALESCE(org, ''), key_id, route, model`, nowUTC())
+	GROUP BY substr(ts, 1, 10), COALESCE(org, ''), COALESCE(NULLIF(user, ''), key_id), key_id, route, model, COALESCE(project, '')`, nowUTC())
 	if err != nil {
 		return 0, err
 	}
@@ -247,17 +272,20 @@ SELECT substr(ts, 1, 10),
 
 // RecordAggregate 从单请求明细增量累计一条聚合（UNIQUE 冲突累加）。
 // 与 Rebuild 二选一：高频路径用增量，管理面用 Rebuild。
-func (s *Store) RecordAggregate(org, keyName, route, model string, ts string,
+func (s *Store) RecordAggregate(org, user, project, keyName, route, model string, ts string,
 	prompt, cached, completion int64, isErr bool, estimated float64) error {
 	if len(ts) < 10 {
 		ts = nowUTC()
 	}
 	date := ts[:10]
+	if user == "" {
+		user = keyName // 无用户归因退化为 Key 名（成本明细 user 维度不过空）
+	}
 	_, err := s.DB.Exec(`
-INSERT INTO model_usage_daily (date, org_name, user_name, key_name, route, model,
+INSERT INTO model_usage_daily (date, org_name, user_name, key_name, route, model, project,
 	prompt_tokens, cached_tokens, completion_tokens, request_count, error_count,
 	estimated_cost_usd, updated_at)
-	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 	ON CONFLICT(date, org_name, user_name, key_name, route, model) DO UPDATE SET
 		prompt_tokens = prompt_tokens + excluded.prompt_tokens,
 		cached_tokens = cached_tokens + excluded.cached_tokens,
@@ -266,7 +294,7 @@ INSERT INTO model_usage_daily (date, org_name, user_name, key_name, route, model
 		error_count = error_count + excluded.error_count,
 		estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd,
 		updated_at = excluded.updated_at`,
-		date, org, "", keyName, route, model, prompt, cached, completion,
+		date, org, user, keyName, route, model, project, prompt, cached, completion,
 		1, boolInt(isErr), estimated, nowUTC())
 	return err
 }
@@ -566,6 +594,24 @@ type OrgInvoice struct {
 	Month string      `json:"month"`
 	Lines []*DailyRow `json:"lines"`
 	Total float64     `json:"total_usd"`
+}
+
+// InvoiceCSV 组织月度费用汇总 CSV 导出（内部对账视图导出；非发票）。
+// 列：month,org,route,model,prompt_tokens,cached_tokens,completion_tokens,requests,errors,estimated_cost_usd
+func (s *Store) InvoiceCSV(org, month string) (string, error) {
+	inv, err := s.OrgInvoiceLines(org, month)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	b.WriteString("month,org,route,model,prompt_tokens,cached_tokens,completion_tokens,requests,errors,estimated_cost_usd\n")
+	for _, l := range inv.Lines {
+		b.WriteString(fmt.Sprintf("%s,%s,%s,%s,%d,%d,%d,%d,%d,%.6f\n",
+			inv.Month, inv.Org, l.Route, l.Model, l.PromptTokens, l.CachedTokens,
+			l.CompletionTokens, l.Requests, l.Errors, l.EstimatedUSD))
+	}
+	b.WriteString(fmt.Sprintf("%s,%s,TOTAL,,,,,,,%.6f\n", inv.Month, inv.Org, inv.Total))
+	return b.String(), nil
 }
 
 // OrgInvoiceLines 组织某月账单明细（route/model 维度）。

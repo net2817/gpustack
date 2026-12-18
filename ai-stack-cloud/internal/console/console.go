@@ -62,6 +62,7 @@ type Deps struct {
 	// 组织计费：预算/费用汇总（内部额度管理=计费；不做发票/正式出账）
 	SetOrgBudget    func(org string, usd float64) error
 	OrgInvoice      func(org, month string) (any, error)
+	InvoiceCSV      func(org, month string) (string, error)
 	OrgBudgetStatus func(org string) (any, error)
 	// HPO sweep（F-H-01：Create 展开网格 / run 提交 trial jobs / report 评测驱动排序）
 	CreateSweep      func(raw []byte) (any, error)
@@ -566,6 +567,18 @@ func (c *Console) handleGet(w http.ResponseWriter, r *http.Request, key string) 
 			return
 		}
 		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/invoice")
+		if r.URL.Query().Get("format") == "csv" && c.deps.InvoiceCSV != nil {
+			// 计费报表 CSV 导出（内部对账口径；month=YYYY-MM）
+			csvData, err := c.deps.InvoiceCSV(org, r.URL.Query().Get("month"))
+			if err != nil {
+				errMsg(w, 500, err.Error())
+				return
+			}
+			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=invoice-%s.csv", org))
+			_, _ = w.Write([]byte(csvData))
+			return
+		}
 		v, err := c.deps.OrgInvoice(org, r.URL.Query().Get("month"))
 		c.ok(w, key, "orgs.invoice", v, err)
 	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/budget"):

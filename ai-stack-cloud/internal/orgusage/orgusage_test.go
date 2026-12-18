@@ -36,15 +36,15 @@ func TestRebuildFromTraces(t *testing.T) {
 		prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0,
 		cached_tokens INTEGER NOT NULL DEFAULT 0, estimated INTEGER NOT NULL DEFAULT 0,
 		err_code TEXT NOT NULL DEFAULT '', session_id TEXT NOT NULL DEFAULT '',
-		turn INTEGER NOT NULL DEFAULT 0, org TEXT NOT NULL DEFAULT ''
+		turn INTEGER NOT NULL DEFAULT 0, org TEXT NOT NULL DEFAULT '', user TEXT NOT NULL DEFAULT ''
 	)`); err != nil {
 		t.Fatal(err)
 	}
 	// 造 3 条 trace（2 成功 1 失败，跨 2 天 2 组织）
 	traces := []string{
-		`INSERT INTO request_traces (trace_id,ts,route,model,key_id,status,prompt_tokens,completion_tokens,cached_tokens,estimated,org) VALUES ('t1','2026-12-18T01:00:00Z','qwen-fp8','otel','ak-demo',200,100,50,20,1,'org-med')`,
-		`INSERT INTO request_traces (trace_id,ts,route,model,key_id,status,prompt_tokens,completion_tokens,cached_tokens,estimated,org) VALUES ('t2','2026-12-18T02:00:00Z','qwen-fp8','otel','ak-demo',200,200,60,0,1,'org-med')`,
-		`INSERT INTO request_traces (trace_id,ts,route,model,key_id,status,prompt_tokens,completion_tokens,cached_tokens,estimated,org) VALUES ('t3','2026-12-19T01:00:00Z','qwen','otel2','ak-other',500,10,0,0,0,'org-qa')`,
+		`INSERT INTO request_traces (trace_id,ts,route,model,key_id,status,prompt_tokens,completion_tokens,cached_tokens,estimated,org,user,project) VALUES ('t1','2026-12-18T01:00:00Z','qwen-fp8','otel','ak-demo',200,100,50,20,1,'org-med','alice','proj-med')`,
+		`INSERT INTO request_traces (trace_id,ts,route,model,key_id,status,prompt_tokens,completion_tokens,cached_tokens,estimated,org,user,project) VALUES ('t2','2026-12-18T02:00:00Z','qwen-fp8','otel','ak-demo',200,200,60,0,1,'org-med','alice','proj-med')`,
+		`INSERT INTO request_traces (trace_id,ts,route,model,key_id,status,prompt_tokens,completion_tokens,cached_tokens,estimated,org,user,project) VALUES ('t3','2026-12-19T01:00:00Z','qwen','otel2','ak-other',500,10,0,0,0,'org-qa','bob','proj-qa')`,
 	}
 	for _, q := range traces {
 		if _, err := ou.DB.Exec(q); err != nil {
@@ -98,7 +98,7 @@ func TestRebuildFromTraces(t *testing.T) {
 func TestRecordAggregateIncrement(t *testing.T) {
 	ou := newStore(t)
 	for i := 0; i < 3; i++ {
-		if err := ou.RecordAggregate("org-x", "ak-1", "route-a", "model-a", "2026-12-18T10:00:00Z", 100, 10, 50, false, 0.5); err != nil {
+		if err := ou.RecordAggregate("org-x", "alice", "proj-a", "ak-1", "route-a", "model-a", "2026-12-18T10:00:00Z", 100, 10, 50, false, 0.5); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -110,7 +110,7 @@ func TestRecordAggregateIncrement(t *testing.T) {
 		t.Fatalf("增量累计不对: %+v", rows[0])
 	}
 	// 不同日分桶
-	if err := ou.RecordAggregate("org-x", "ak-1", "route-a", "model-a", "2026-12-19T10:00:00Z", 100, 0, 50, false, 0.5); err != nil {
+	if err := ou.RecordAggregate("org-x", "alice", "proj-a", "ak-1", "route-a", "model-a", "2026-12-19T10:00:00Z", 100, 0, 50, false, 0.5); err != nil {
 		t.Fatal(err)
 	}
 	rows, _ = ou.Query(QueryParams{GroupBy: "date"})
@@ -225,7 +225,7 @@ func TestOrgBudgetAndInvoice(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 当月费用 8.5（未触顶）
-	if err := ou.RecordAggregate("med", "ak-1", "r", "m", time.Now().UTC().Format("2006-01-02")+"T10:00:00Z", 100, 0, 50, false, 8.5); err != nil {
+	if err := ou.RecordAggregate("med", "alice", "proj-med", "ak-1", "r", "m", time.Now().UTC().Format("2006-01-02")+"T10:00:00Z", 100, 0, 50, false, 8.5); err != nil {
 		t.Fatal(err)
 	}
 	if exceeded, err := ou.IsOrgExceeded("med"); err != nil || exceeded {
@@ -236,7 +236,7 @@ func TestOrgBudgetAndInvoice(t *testing.T) {
 		t.Fatalf("未触顶 fired 应空: %d %v", len(fired), err)
 	}
 	// 加到 11 → 触顶
-	if err := ou.RecordAggregate("med", "ak-1", "r", "m", time.Now().UTC().Format("2006-01-02")+"T11:00:00Z", 100, 0, 50, false, 2.5); err != nil {
+	if err := ou.RecordAggregate("med", "alice", "proj-med", "ak-1", "r", "m", time.Now().UTC().Format("2006-01-02")+"T11:00:00Z", 100, 0, 50, false, 2.5); err != nil {
 		t.Fatal(err)
 	}
 	exceeded, err := ou.IsOrgExceeded("med")

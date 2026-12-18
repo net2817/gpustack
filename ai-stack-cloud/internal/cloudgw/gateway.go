@@ -55,6 +55,7 @@ type KeyConfig struct {
 	Name              string `json:"name"`
 	Project           string `json:"project"`             // 计量归属项目（C10）
 	Org               string `json:"org,omitempty"`       // 归因组织（orgusage 快照链源头；''=无组织归因）
+	User              string `json:"user,omitempty"`      // 归因用户（Key 的 owner 用户名；成本明细 user 维度源头）
 	RPMLimit          int    `json:"rpm_limit"`           // 每分钟请求上限（0 = 不限）
 	TPMLimit          int64  `json:"tpm_limit"`           // 每分钟 token 上限（0 = 不限）
 	Concurrency       int    `json:"concurrency"`         // 每 Key 并发请求上限（0 = 不限）
@@ -749,7 +750,7 @@ func (rc *recorder) finish() {
 			Status: rc.status, Stream: rc.isStream,
 			TTFTMs: ttftMs, PrefillMs: ttftMs, DecodeMs: decodeMs, TotalMs: totalMs,
 			PromptTok: prompt, CompTok: completion, CachedTok: cached, Estimated: estimated,
-			ErrCode: errCode, SessionID: rc.sessionID, Org: rc.kc.Org,
+			ErrCode: errCode, SessionID: rc.sessionID, Org: rc.kc.Org, User: rc.kc.User,
 		})
 	}
 	if rc.g.meter == nil {

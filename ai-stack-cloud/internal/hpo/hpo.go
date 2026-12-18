@@ -184,6 +184,9 @@ func (s *Store) Create(spec SweepSpecYAML) (*Sweep, error) {
 	if spec.Name == "" || spec.Project == "" || spec.BaseModel == "" {
 		return nil, fmt.Errorf("name/project/base_model 必填")
 	}
+	if spec.Image == "" {
+		return nil, fmt.Errorf("image 必填（trial 容器镜像，如 local-pime/vllm-openai:v0.18.0）")
+	}
 	backend := spec.Backend
 	if backend == "" {
 		backend = "grid"
