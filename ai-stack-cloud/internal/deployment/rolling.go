@@ -54,16 +54,26 @@ func (c *Controller) RollingStep(name string) (bool, error) {
 			ready++
 		}
 	}
-	// 阶段 1：新副本未就绪数不足（保持 1 个在途追加）
+	// 阶段 1：按需追加新副本（SURGE=1：保持至多 1 个在途；总数不足 OldDesired 才追加）
+	newCount := 0
 	inFlight := 0
 	for _, rep := range d.Replicas {
-		if rep.Index >= r.OldDesired && rep.Status == ReplicaStarting {
-			inFlight++
+		if rep.Index >= r.OldDesired && rep.Status != ReplicaTerminated {
+			newCount++
+			if rep.Status == ReplicaStarting {
+				inFlight++
+			}
 		}
 	}
-	if ready == 0 && inFlight == 0 {
-		// 追加第一个新副本（用新版本；Spec.Version 还是旧版本，需临时覆盖）
+	if newCount < r.OldDesired && inFlight == 0 {
+		// 追加新副本（用新版本；Spec.Version 还是旧版本，需临时覆盖）。
+		// 序号取现有副本最大 Index+1（OldDesired 固定值会把第一个新副本反复覆盖）
 		idx := r.OldDesired
+		for _, rep := range d.Replicas {
+			if rep.Index >= idx {
+				idx = rep.Index + 1
+			}
+		}
 		if err := c.startReplicaWithVersion(d, idx, r.NewVersion); err != nil {
 			return false, fmt.Errorf("追加新版本副本失败: %w", err)
 		}

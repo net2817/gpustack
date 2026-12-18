@@ -124,19 +124,28 @@ func (s *Store) StartRolling(name, oldVer, newVer string) error {
 }
 
 // FinishRolling 滚动收尾：Spec.Version 换新、副本号重排（0..N-1）、清 rolling_state。
+// 幽灵行防御（12-19 真机教训）：先清全部副本行再重排——被摘的旧副本行若残留
+// （starting/failed 状态），Reconcile 会对它触发健康超时→失败重启，滚动完成后
+// 幽灵 Pod 被反复拉起且路由指向失效端点（502）。
 func (s *Store) FinishRolling(name, newVer string) error {
+	// 先取快照保留 running 副本（必须在删行之前——删行后 Get 拿到空集）
 	d, err := s.Get(name)
 	if err != nil {
 		return err
 	}
-	// 副本号重排：保留 running 副本，按原顺序重编 0..N-1
 	kept := make([]Replica, 0, len(d.Replicas))
 	for _, rep := range d.Replicas {
 		if rep.Status == ReplicaRunning {
 			kept = append(kept, rep)
 		}
 	}
+	// 清全部旧行（幽灵行防御）——快照已在手
+	if err := s.DeleteReplicasByDeployment(name); err != nil {
+		return err
+	}
+	// 重排写回：全新行（旧 ID 已随删行失效）
 	for i := range kept {
+		kept[i].ID = 0
 		kept[i].Index = i
 		kept[i].UpdatedAt = s.now()
 		if _, err := s.UpsertReplica(kept[i]); err != nil {

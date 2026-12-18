@@ -648,6 +648,15 @@ func (c *Console) handleMutate(w http.ResponseWriter, r *http.Request, key strin
 		body := readAll(r)
 		v, err := c.deps.ImportModel(body)
 		c.mutJSON(w, r, key, "models.import", string(body), v, err)
+	case strings.HasPrefix(path, "models/") && strings.HasSuffix(path, "/variants") && len(strings.Split(strings.TrimPrefix(path, "models/"), "/")) == 2:
+		// F-D1-03 变体登记：POST /api/models/<name>/variants
+		if c.deps.RegisterVariant == nil {
+			errMsg(w, 501, "变体路由未启用（server 未注入 modelctl）")
+			return
+		}
+		body := readAll(r)
+		v, err := c.deps.RegisterVariant(string(body))
+		c.mutJSON(w, r, key, "models.variants.register", string(body), v, err)
 	case strings.HasPrefix(path, "models/"):
 		rest := strings.TrimPrefix(path, "models/") // name/version
 		parts := strings.SplitN(rest, "/", 2)
