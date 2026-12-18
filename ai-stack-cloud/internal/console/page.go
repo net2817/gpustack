@@ -87,7 +87,7 @@ body.loggedout .topbar,body.loggedout .tabs,body.loggedout .wrap,body.loggedout 
 <button class="on" data-v="nodes">节点</button><button data-v="models">模型</button><button data-v="deployments">部署</button>
 <button data-v="catalog">模型目录</button><button data-v="lora">LoRA</button>
 <button data-v="engines">后端</button><button data-v="quota">配额</button><button data-v="users">用户</button><button data-v="billing">计费</button><button data-v="gateway">网关</button><button data-v="jobs">任务</button>
-<button data-v="usage">用量</button><button data-v="trace">追踪</button><button data-v="audit">审计</button>
+<button data-v="usage">用量</button><button data-v="biz">业务分析</button><button data-v="hpo">调参评测</button><button data-v="trace">追踪</button><button data-v="audit">审计</button>
 </div><div class="wrap" id="view">加载中…</div>
 <div class="foot">© 2026 <b>璞睿 PRIME</b> · PRIME 算力平台 · 自研控制面</div>
 <script>
@@ -442,6 +442,111 @@ views.usage = async function(el){
     + '<button type="button" onclick="renderGpuHours()">刷新</button></form><div id="g-t">加载中…</div>';
   renderUsage(); renderUsageCost(); renderGpuHours();
 };
+
+// 业务分析（F-B-02）：主题聚类（规则分类）+ 反馈标签 + A/B 实验 + FOCUS 导出。
+views.biz = async function(el){
+  el.innerHTML = '<h3>主题聚类（请求自动分类；对标 Langfuse topics）</h3>'
+    + '<form onsubmit="return false;"><label>时间窗(小时)<input id="bz-hours" value="24"></label>'
+    + '<button type="button" onclick="renderTopics()">刷新</button></form><div id="bz-t">加载中…</div>'
+    + '<h3>反馈标签（业务方 up/down/flag）</h3><form onsubmit="return false;">'
+    + '<label>路由名<input id="fb-route"></label><label>标签'
+    + '<select id="fb-label"><option>up</option><option>down</option><option>flag</option></select></label>'
+    + '<label>备注<input id="fb-comment"></label>'
+    + '<button type="button" onclick="addFeedback()">提交</button></form><div id="fb-t">加载中…</div>'
+    + '<h3>A/B 实验（模型/提示词两臂对比）</h3><div id="ab-t">加载中…</div>'
+    + '<h3>FOCUS 1.3 成本导出（Bill 聚合列语义）</h3><div id="fo-t">加载中…</div>';
+  renderTopics(); renderFeedback(); renderAB(); renderFocus();
+};
+async function renderTopics(){
+  const h = v('bz-hours')||'24';
+  const r = await j('/api/v1/insight/topics?hours='+encodeURIComponent(h));
+  const el = document.getElementById('bz-t');
+  if(!r.ok){el.innerHTML='<p>'+esc(r.data.error)+'</p>';return;}
+  const topics = r.data.topics||[];
+  el.innerHTML = topics.length ? tbl([
+    {t:'主题', f:x=>esc(x.topic)},
+    {t:'请求数', f:x=>esc(x.count)},
+    {t:'占比', f:x=>esc(x.pct!=null?(x.pct*100).toFixed(1)+'%':'-')},
+    {t:'错误率', f:x=>x.err_rate!=null?esc((x.err_rate*100).toFixed(1)+'%'):'-'}
+  ], topics) : '<p class="muted">窗口内无请求数据</p>';
+}
+async function renderFeedback(){
+  const r = await j('/api/v1/insight/feedback');
+  const el = document.getElementById('fb-t');
+  if(!r.ok){el.innerHTML='<p>'+esc(r.data.error)+'</p>';return;}
+  const fb = r.data.feedback||[];
+  el.innerHTML = fb.length ? tbl([
+    {t:'时间', f:x=>esc((x.created_at||'').replace('T',' '))},
+    {t:'路由', f:x=>esc(x.route)},
+    {t:'标签', f:x=>{const cls=x.label==='up'?'b-ok':(x.label==='down'?'b-bad':'b-warn');return '<span class="badge '+cls+'">'+esc(x.label)+'</span>';}},
+    {t:'备注', f:x=>esc(x.comment||'-')},
+    {t:'Key', f:x=>esc(x.key_id||'-')}
+  ], fb) : '<p class="muted">暂无反馈</p>';
+}
+async function addFeedback(){
+  const body = {route: v('fb-route'), label: v('fb-label'), comment: v('fb-comment')};
+  if(!body.route){alert('请填路由名');return;}
+  const r = await j('/api/v1/insight/feedback',{method:'POST',body:JSON.stringify(body)});
+  if(r.ok){ renderFeedback(); } else { alert('失败: '+(r.data.error||'')); }
+}
+async function renderAB(){
+  const r = await j('/api/v1/abtests');
+  const el = document.getElementById('ab-t');
+  if(!r.ok){el.innerHTML='<p class="muted">A/B 端点未启用（'+esc(r.data.error)+'）</p>';return;}
+  const rows = r.data.tests || r.data || [];
+  el.innerHTML = rows.length ? tbl([
+    {t:'实验', f:x=>esc(x.name)},
+    {t:'路由', f:x=>esc(x.route)},
+    {t:'状态', f:x=>badge(x.status)},
+    {t:'创建', f:x=>esc((x.created_at||'').replace('T',' '))}
+  ], rows) : '<p class="muted">暂无实验</p>';
+}
+async function renderFocus(){
+  const r = await j('/api/v1/focus/export');
+  const el = document.getElementById('fo-t');
+  if(!r.ok){el.innerHTML='<p class="muted">FOCUS 导出未启用（'+esc(r.data.error)+'）</p>';return;}
+  const rows = r.data.rows || r.data || [];
+  el.innerHTML = rows.length ? tbl([
+    {t:'账期', f:x=>esc(x.BillingPeriod)},
+    {t:'费用类别', f:x=>esc(x.ChargeCategory)},
+    {t:'路由/SKU', f:x=>esc(x.SkuPriceId||x.route)},
+    {t:'成本 $', f:x=>esc((x.CostUsd ?? x.cost_usd ?? 0).toString())}
+  ], rows) + '<p class="muted">FOCUS 1.3 列语义（BillingPeriod/ChargeCategory/SkuPriceId）</p>' : '<p class="muted">暂无账期数据</p>';
+}
+
+// HPO sweep 视图（F-H-01/F-H-02：网格调参 + 评测驱动排序）
+views.hpo = async function(el){
+  el.innerHTML = '<h3>HPO 调参 sweep（网格展开 → trial 子任务 → 评测排序）</h3><div id="hp-t">加载中…</div>'
+    + '<h3>评测记录（evals）</h3><div id="ev-t">加载中…</div>';
+  renderSweeps(); renderEvals();
+};
+async function renderSweeps(){
+  const r = await j('/api/hpo/sweeps');
+  const el = document.getElementById('hp-t');
+  if(!r.ok){el.innerHTML='<p>'+esc(r.data.error)+'</p>';return;}
+  el.innerHTML = r.data.length ? tbl([
+    {t:'ID', f:x=>esc(x.id)},
+    {t:'名称', f:x=>esc(x.name)},
+    {t:'基座模型', f:x=>esc(x.base_model)},
+    {t:'后端', f:x=>esc(x.backend)},
+    {t:'状态', f:x=>badge(x.status)},
+    {t:'trial 数', f:x=>esc((x.trials||[]).length)}
+  ], r.data) : '<p class="muted">暂无 sweep（POST /api/hpo/sweeps 创建）</p>';
+}
+async function renderEvals(){
+  const r = await j('/api/evals');
+  const el = document.getElementById('ev-t');
+  if(!r.ok){el.innerHTML='<p class="muted">评测未启用</p>';return;}
+  const rows = r.data || [];
+  el.innerHTML = rows.length ? tbl([
+    {t:'ID', f:x=>esc(x.id)},
+    {t:'模型', f:x=>esc(x.model)},
+    {t:'状态', f:x=>badge(x.status)},
+    {t:'通过率', f:x=>x.pass_rate!=null?esc((typeof x.pass_rate==='number'&&x.pass_rate<=1?(x.pass_rate*100).toFixed(1):x.pass_rate)+'%'):'-'},
+    {t:'样本', f:x=>esc(x.total)},
+    {t:'创建', f:x=>esc((x.created_at||'').replace('T',' '))}
+  ], rows) : '<p class="muted">暂无评测</p>';
+}
 async function renderUsage(){
   const p = v('u-proj');
   const r = await j('/api/usage/project'+(p?'?project='+encodeURIComponent(p):''));

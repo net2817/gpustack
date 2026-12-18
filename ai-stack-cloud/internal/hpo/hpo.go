@@ -25,38 +25,38 @@ import (
 
 // Sweep 超参搜索任务。
 type Sweep struct {
-	ID        int64           `json:"id"`
-	Name      string          `json:"name"`
-	Project   string          `json:"project"`
-	BaseModel string          `json:"base_model"`  // 基模 name@version
-	Dataset   string          `json:"dataset"`     // 数据集 name@version（F-T-04 血缘联动）
-	Backend   string          `json:"backend"`     // grid（内置）| optuna | raytune
-	Status    string          `json:"status"`      // running / done / aborted
-	Trials    []TrialSpec     `json:"trials"`      // 试验组（grid 展开或后端建议）
-	Template  string          `json:"template"`    // LoRA 模板名（F-H-03）
-	CreatedAt string          `json:"created_at"`
-	UpdatedAt string          `json:"updated_at"`
+	ID        int64       `json:"id"`
+	Name      string      `json:"name"`
+	Project   string      `json:"project"`
+	BaseModel string      `json:"base_model"` // 基模 name@version
+	Dataset   string      `json:"dataset"`    // 数据集 name@version（F-T-04 血缘联动）
+	Backend   string      `json:"backend"`    // grid（内置）| optuna | raytune
+	Status    string      `json:"status"`     // running / done / aborted
+	Trials    []TrialSpec `json:"trials"`     // 试验组（grid 展开或后端建议）
+	Template  string      `json:"template"`   // LoRA 模板名（F-H-03）
+	CreatedAt string      `json:"created_at"`
+	UpdatedAt string      `json:"updated_at"`
 }
 
 // TrialSpec 单试验组（一组超参 = 一个子任务）。
 type TrialSpec struct {
-	Index   int               `json:"index"`   // 组号
-	Params  map[string]string `json:"params"`  // 超参（lr/rank/epoch/...）
-	JobID   string            `json:"job_id,omitempty"`   // 子任务 ID（提交后回填）
-	Status  string            `json:"status"`             // pending / running / done / failed
-	PassRate float64          `json:"pass_rate"`          // F-H-02 评测驱动（-1=未评测）
-	AvgScore float64          `json:"avg_score"`          // judge 平均分
-	ResultJSON string        `json:"result_json,omitempty"` // 训练产物引用
+	Index      int               `json:"index"`                 // 组号
+	Params     map[string]string `json:"params"`                // 超参（lr/rank/epoch/...）
+	JobID      string            `json:"job_id,omitempty"`      // 子任务 ID（提交后回填）
+	Status     string            `json:"status"`                // pending / running / done / failed
+	PassRate   float64           `json:"pass_rate"`             // F-H-02 评测驱动（-1=未评测）
+	AvgScore   float64           `json:"avg_score"`             // judge 平均分
+	ResultJSON string            `json:"result_json,omitempty"` // 训练产物引用
 }
 
 // SweepSpecYAML sweep 提交 YAML（内联 trials 或模板展开）。
 type SweepSpecYAML struct {
-	Name      string   `yaml:"name" json:"name"`
-	Project   string   `yaml:"project" json:"project"`
-	BaseModel string   `yaml:"base_model" json:"base_model"`
-	Dataset   string   `yaml:"dataset" json:"dataset"`
-	Backend   string   `yaml:"backend" json:"backend"` // grid | optuna | raytune
-	Template  string   `yaml:"template" json:"template"` // LoRA 档位模板名（空=自定义 trials）
+	Name      string `yaml:"name" json:"name"`
+	Project   string `yaml:"project" json:"project"`
+	BaseModel string `yaml:"base_model" json:"base_model"`
+	Dataset   string `yaml:"dataset" json:"dataset"`
+	Backend   string `yaml:"backend" json:"backend"`   // grid | optuna | raytune
+	Template  string `yaml:"template" json:"template"` // LoRA 档位模板名（空=自定义 trials）
 	// Grid 网格空间：每参数的档位列表（笛卡尔积展开为 trials）
 	Grid map[string][]string `yaml:"grid,omitempty" json:"grid,omitempty"`
 	// Command 模板：{lr}/{rank}/{epoch}/{target_modules} 占位由组参数渲染
@@ -220,10 +220,20 @@ type TrialJobSpec struct {
 }
 
 // TrialJobs 为 sweep 生成全部子任务 spec（调用方逐个 Submit；JobID 回填 UpdateTrial）。
+// 输出隔离（12-19 sweep-med3 诚实记录的模板缺陷修复）：trial 输出写各自
+// /workspace/out-t<index>（容器隔离天然成立），禁止写共享 dataset 目录
+// （hostPath 多 trial 互踩 → params.json 被最后一个 trial 覆盖）。
+// 命令模板可用 {trial_dir} 占位（渲染为 per-trial 输出相对目录）。
 func (sw *Sweep) TrialJobs() []TrialJobSpec {
 	out := make([]TrialJobSpec, 0, len(sw.Trials))
 	for _, tr := range sw.Trials {
-		cmd := RenderCommand(sw.commandTemplate(), tr.Params)
+		params := map[string]string{}
+		for k, v := range tr.Params {
+			params[k] = v
+		}
+		trialDir := fmt.Sprintf("out-t%d", tr.Index)
+		params["trial_dir"] = trialDir
+		cmd := RenderCommand(sw.commandTemplate(), params)
 		out = append(out, TrialJobSpec{
 			SweepID: sw.ID, Trial: tr,
 			JobYAML: map[string]any{
@@ -333,10 +343,10 @@ func (s *Store) UpdateTrial(sweepID int64, index int, patch TrialSpec) error {
 
 // Report F-H-02 评测驱动排序报告（pass_rate 降序，failed 沉底）。
 type Report struct {
-	SweepID int64         `json:"sweep_id"`
-	Best    *TrialSpec    `json:"best,omitempty"`
-	Ranking []TrialSpec   `json:"ranking"`
-	Note    string        `json:"note"`
+	SweepID int64       `json:"sweep_id"`
+	Best    *TrialSpec  `json:"best,omitempty"`
+	Ranking []TrialSpec `json:"ranking"`
+	Note    string      `json:"note"`
 }
 
 // BuildReport 生成排序报告（最优组一键注册的候选）。
@@ -369,5 +379,5 @@ func BuildReport(sw *Sweep) *Report {
 
 // ---- JSON helper（避免 import 循环的薄封装）----
 
-func jsonMarshal(v any) ([]byte, error)  { return json.Marshal(v) }
+func jsonMarshal(v any) ([]byte, error)   { return json.Marshal(v) }
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }

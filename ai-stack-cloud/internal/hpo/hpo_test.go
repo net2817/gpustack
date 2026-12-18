@@ -2,6 +2,7 @@ package hpo
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -87,7 +88,7 @@ func TestCreateGridAndLifecycle(t *testing.T) {
 	s := newStore(t)
 	sw, err := s.Create(SweepSpecYAML{
 		Name: "g1", Project: "p", BaseModel: "m@v1",
-		Grid:   map[string][]string{"lr": {"1e-4", "2e-4"}, "rank": {"8", "16"}},
+		Grid:    map[string][]string{"lr": {"1e-4", "2e-4"}, "rank": {"8", "16"}},
 		Command: "train --lr {lr} --rank {rank}",
 	})
 	if err != nil {
@@ -161,5 +162,34 @@ func TestCreateValidations(t *testing.T) {
 	}
 	if _, err := s.Create(SweepSpecYAML{Name: "x", Project: "p", BaseModel: "m", Grid: big}); err == nil {
 		t.Fatal("超 64 组应拒绝")
+	}
+}
+
+// 输出隔离（12-19 sweep-med3 模板缺陷修复）：{trial_dir} 占位按 trial 渲染，
+// 各 trial 命令写独立目录（容器隔离 + 占位注入双层保障）。
+func TestTrialJobsOutputIsolation(t *testing.T) {
+	sw := &Sweep{
+		ID: 1, Name: "sw-iso", Project: "demo", BaseModel: "qwen@v1", Dataset: "ds@v1",
+		Backend: "grid", Status: "running",
+		Trials: []TrialSpec{
+			{Index: 0, Params: map[string]string{"lr": "1e-4", "rank": "16", "_command_template": "train --lr {lr} --rank {rank} --out {trial_dir}"}},
+			{Index: 1, Params: map[string]string{"lr": "2e-4", "rank": "32"}},
+		},
+	}
+	tjs := sw.TrialJobs()
+	if len(tjs) != 2 {
+		t.Fatalf("应 2 trial jobs，得到 %d", len(tjs))
+	}
+	for i, tj := range tjs {
+		cmd := tj.JobYAML["command"].(string)
+		if !strings.Contains(cmd, fmt.Sprintf("out-t%d", i)) {
+			t.Errorf("trial %d 命令应含独立输出目录 out-t%d: %s", i, i, cmd)
+		}
+	}
+	// 两 trial 输出目录互不相同
+	c0 := tjs[0].JobYAML["command"].(string)
+	c1 := tjs[1].JobYAML["command"].(string)
+	if strings.Contains(c0, "out-t1") || strings.Contains(c1, "out-t0") {
+		t.Error("trial 输出目录互串")
 	}
 }

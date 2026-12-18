@@ -1,6 +1,6 @@
 #!/bin/bash
 # 212 验证脚本（Deployment 对象 + Prime 风格控制台部署后探活）
-K=pime-212-admin
+K=${ADMIN_KEY:-}
 B=https://172.25.1.212:8090
 CA=/data/pime/pki/ca.crt
 echo "--- / 页面 ---"
@@ -23,5 +23,5 @@ curl -sk --cacert $CA -H "X-API-Key: $K" -X POST $B/api/deployments/qwen-05b-pro
 curl -sk --cacert $CA -H "X-API-Key: $K" -X DELETE $B/api/deployments/qwen-05b-prod -o /dev/null -w "delete=%{http_code}\n"
 curl -sk --cacert $CA -H "X-API-Key: $K" $B/api/deployments; echo
 echo "--- 网关静态路由仍可用（真推理） ---"
-curl -sk --cacert $CA $B:8091/v1/chat/completions -H "Authorization: Bearer sk-212-biz-01" -H "Content-Type: application/json" \
+curl -sk --cacert $CA $B:8091/v1/chat/completions -H "Authorization: Bearer ${BIZ_KEY:-}" -H "Content-Type: application/json" \
   -d '{"model":"qwen2.5-0.5b-instruct","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":12}' | head -c 220; echo
