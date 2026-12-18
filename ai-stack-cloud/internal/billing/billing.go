@@ -215,6 +215,28 @@ type ChargeArgs struct {
 	Completion int64
 }
 
+// ChargeArgsCost 只算不扣（FOCUS 报表/A-B 分析/insight 共用的成本口径；不动额度）。
+func (s *Store) ChargeArgsCost(model string, prompt, cached, completion int64) (float64, error) {
+	price, ok, err := s.GetPrice(model)
+	if err != nil || !ok {
+		return 0, err
+	}
+	pc := price.PriceCached
+	if pc == 0 {
+		pc = price.PriceIn
+	}
+	mul := price.Multiplier
+	if mul <= 0 {
+		mul = 1
+	}
+	nonCached := prompt - cached
+	if nonCached < 0 {
+		nonCached = 0
+	}
+	return (float64(nonCached)*price.PriceIn + float64(cached)*pc +
+		float64(completion)*price.PriceOut) / 1_000_000 * mul, nil
+}
+
 // Charge 计费并扣额度。模型无价格配置 → cost 0 不扣额度（记 used=0 保持）。
 // 额度耗尽（remain < cost 且非 unlimited）→ Exceeded=true（网关层拒后续请求）。
 func (s *Store) Charge(args ChargeArgs) (*Charge, error) {

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"ai-stack-cloud/internal/abtest"
 	"ai-stack-cloud/internal/abuse"
 	"ai-stack-cloud/internal/auth"
 	"ai-stack-cloud/internal/autoscaler"
@@ -42,6 +43,7 @@ import (
 	"ai-stack-cloud/internal/monitor"
 	"ai-stack-cloud/internal/drift"
 	"ai-stack-cloud/internal/focus"
+	"ai-stack-cloud/internal/insight"
 	"ai-stack-cloud/internal/manifest"
 	"ai-stack-cloud/internal/node"
 	"ai-stack-cloud/internal/otelmap"
@@ -530,6 +532,18 @@ func main() {
 		JudgeModel:    *evalJudgeModel,
 		Concurrency:   4,
 	}
+	// F-OB-03 评测-监控闭环（N2）：在线评测周期闭环（PIME_EVAL_LOOP_MODEL/HOURS/RATE 配置；
+	// model 空=关闭）——线上采样回流 → LLM-as-Judge → pass_rate 进 monitor 时序
+	started := startEvalLoop(evalLoopConfig{
+		Model:      envOr("PIME_EVAL_LOOP_MODEL", ""),
+		Hours:      envInt("PIME_EVAL_LOOP_HOURS", 6),
+		Rate:       float64(envInt("PIME_EVAL_LOOP_RATE_PCT", 10)) / 100,
+		Limit:      envInt("PIME_EVAL_LOOP_LIMIT", 50),
+		MaskPrompt: envOr("PIME_EVAL_LOOP_MASK", "") != "",
+	}, evalStore, evalRunner, evCfg, mon, log.Printf)
+	if started {
+		log.Printf("在线评测闭环已启动（F-OB-03）：pass_rate 进 monitor 时序")
+	}
 	consoleH, err := buildConsole(st.DB, reg, q, repo, adminKeyList, cat, loraReg, jobLauncher, authProvider, *authMode, releaseOrch, gwHotRef, roleBindings, groupsFn, usersStore, evalStore, evalRunner, evCfg, billingStore, depCtrl, gwStore)
 	if err != nil {
 		log.Fatalf("控制台初始化: %v", err)
@@ -612,7 +626,190 @@ func main() {
 		}
 		_, _ = w.Write(body)
 	})
+	focusExporter := focus.New(st.DB)
+	abuseChecker := abuse.New(st.DB)
+	driftChecker := drift.New(st.DB)
+	abStore, err := abtest.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("A/B 实验存储: %v", err)
+	}
+	insightAnalyzer, err := insight.New(st.DB)
+	if err != nil {
+		log.Fatalf("业务分析存储: %v", err)
+	}
+	insightAnalyzer.CostOf = func(route string, prompt, cached, comp int64) float64 {
+		if bs := billingStore; bs != nil {
+			if c, err := bs.ChargeArgsCost(route, prompt, cached, comp); err == nil {
+				return c
+			}
+		}
+		return 0
+	}
+
 	// F-OB-05 会话级视图（F-I-04 会话层级的数据消费面）：列表 + 单会话轮次明细
+	// F-B-05 A/B 实验（复用灰度层分配；报告三列）与 F-B-02 业务分析视图
+	mux.HandleFunc("/api/v1/abtests", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !consoleAdmin(w, r, adminKeyList) {
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			list, err := abStore.List()
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			if list == nil {
+				list = []abtest.Experiment{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"experiments": list})
+		case http.MethodPost:
+			var body struct {
+				Route   string `json:"route"`
+				ArmA    string `json:"arm_a"`
+				ArmB    string `json:"arm_b"`
+				WeightB int    `json:"weight_b"`
+			}
+			if json.NewDecoder(r.Body).Decode(&body) != nil {
+				http.Error(w, "body 应为 {route, arm_a, arm_b, weight_b}", 400)
+				return
+			}
+			e, err := abStore.Create(body.Route, body.ArmA, body.ArmB, body.WeightB)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			// 建实验即设权重（B 臂=叠加层语义）
+			if gwHotRef != nil && gwHotRef.gw != nil {
+				if err := gwHotRef.gw.SetRouteWeights(body.Route, body.ArmB, body.WeightB, 0); err != nil {
+					_ = abStore.Finish(e.ID, "aborted")
+					http.Error(w, "设权重失败（实验已中止）: "+err.Error(), 400)
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(e)
+		default:
+			http.Error(w, "仅支持 GET/POST", 405)
+		}
+	})
+	mux.HandleFunc("/api/v1/abtests/report", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if !consoleAdmin(w, r, adminKeyList) {
+			return
+		}
+		var body struct {
+			ID         int64  `json:"id"`
+			ArmAPass   float64 `json:"arm_a_pass_rate"` // -1=无
+			ArmBPass   float64 `json:"arm_b_pass_rate"`
+			MinSamples int    `json:"min_samples"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || body.ID <= 0 {
+			http.Error(w, "body 应为 {id, arm_a_pass_rate?, arm_b_pass_rate?, min_samples?}", 400)
+			return
+		}
+		e, err := abStore.Get(body.ID)
+		if err != nil {
+			http.Error(w, err.Error(), 404)
+			return
+		}
+		if body.ArmAPass == 0 {
+			body.ArmAPass = -1
+		}
+		if body.ArmBPass == 0 {
+			body.ArmBPass = -1
+		}
+		started, _ := time.Parse(time.RFC3339, e.StartedAt)
+		a, b, err := abStore.Collect(e, started, func(model string, prompt, cached, comp int64) float64 {
+			c, _ := billingStore.ChargeArgsCost(model, prompt, cached, comp)
+			return c
+		})
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		a.PassRate, b.PassRate = body.ArmAPass, body.ArmBPass
+		rep := abtest.BuildReport(e, a, b, body.MinSamples, nil)
+		_ = json.NewEncoder(w).Encode(rep)
+	})
+	mux.HandleFunc("/api/v1/abtests/finish", func(w http.ResponseWriter, r *http.Request) {
+		if !consoleAdmin(w, r, adminKeyList) {
+			return
+		}
+		var body struct {
+			ID     int64  `json:"id"`
+			Status string `json:"status"` // finished / aborted
+			Reset  bool   `json:"reset"`  // 摘 B 臂权重回基线
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			http.Error(w, "body 应为 {id, status, reset?}", 400)
+			return
+		}
+		e, err := abStore.Get(body.ID)
+		if err != nil {
+			http.Error(w, err.Error(), 404)
+			return
+		}
+		if err := abStore.Finish(body.ID, body.Status); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if body.Reset && gwHotRef != nil && gwHotRef.gw != nil {
+			_ = gwHotRef.gw.SetRouteWeights(e.Route, e.ArmB, 0, 0)
+		}
+		writeJSON(w, map[string]any{"ok": true, "id": body.ID, "status": body.Status, "weight_reset": body.Reset})
+	})
+	mux.HandleFunc("/api/v1/insight/topics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		hours := 24
+		if hv := r.URL.Query().Get("hours"); hv != "" {
+			fmt.Sscanf(hv, "%d", &hours)
+		}
+		topics, err := insightAnalyzer.Topics(hours)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if topics == nil {
+			topics = []insight.Topic{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"topics": topics, "hours": hours})
+	})
+	mux.HandleFunc("/api/v1/insight/feedback", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodPost:
+			var body struct {
+				Route   string `json:"route"`
+				Label   string `json:"label"`
+				Comment string `json:"comment"`
+				KeyID   string `json:"key_id"`
+				TraceID string `json:"trace_id"`
+			}
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body.Route == "" {
+				http.Error(w, "body 应为 {route, label(up/down/flag), comment?, key_id?, trace_id?}", 400)
+				return
+			}
+			f, err := insightAnalyzer.AddFeedback(body.Route, body.Label, body.Comment, body.KeyID, body.TraceID)
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(f)
+		case http.MethodGet:
+			fl, err := insightAnalyzer.ListFeedback(100)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			if fl == nil {
+				fl = []insight.Feedback{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"feedback": fl})
+		default:
+			http.Error(w, "仅支持 GET/POST", 405)
+		}
+	})
 	mux.HandleFunc("/api/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if traceStore == nil {
@@ -779,9 +976,6 @@ func main() {
 	if err := focus.EnsureBudgetSchema(st.DB); err != nil {
 		log.Printf("预算 schema: %v", err)
 	}
-	focusExporter := focus.New(st.DB)
-	abuseChecker := abuse.New(st.DB)
-	driftChecker := drift.New(st.DB)
 	if off := envInt("PIME_ABUSE_OFFHOURS_START", -1); off >= 0 {
 		abuseChecker.OffHoursStart = off
 		abuseChecker.OffHoursEnd = envInt("PIME_ABUSE_OFFHOURS_END", 6)
@@ -1421,6 +1615,28 @@ type logWeights struct{ route string }
 func (logWeights) SetWeights(route, newModel string, newWeight, oldWeight int) error {
 	log.Printf("[release] 权重推进（占位，网关未配置） %s: new=%d%% old=%d%%", route, newWeight, oldWeight)
 	return nil
+}
+
+// consoleAdmin /api/v1/* 扩展端点的管理 Key 校验（与 console 层同语义：
+// X-API-Key 或 Bearer 命中 adminKeyList 即通过；失败已写 401 响应返回 false）。
+func consoleAdmin(w http.ResponseWriter, r *http.Request, keys []string) bool {
+	key := r.Header.Get("X-API-Key")
+	if key == "" {
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+			key = strings.TrimSpace(auth[7:])
+		}
+	}
+	if key == "" {
+		http.Error(w, "缺少管理 Key（X-API-Key）", 401)
+		return false
+	}
+	for _, k := range keys {
+		if k != "" && k == key {
+			return true
+		}
+	}
+	http.Error(w, "管理 Key 无效", 401)
+	return false
 }
 
 // planSteps F-D1-02：编排计划步序列（JSON 友好）。
