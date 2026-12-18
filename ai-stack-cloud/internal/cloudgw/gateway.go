@@ -92,6 +92,12 @@ type BillingSink interface {
 	IsExceeded(keyName string) (bool, error)
 }
 
+// OrgBudgetSink 组织月度预算闸门（可选实现；nil 或未实现 = 不启用组织预算）。
+// 参考官方语义：组织是计费租户维度（consumer principal），预算触顶 = 请求前 429。
+type OrgBudgetSink interface {
+	IsOrgExceeded(org string) (bool, error)
+}
+
 // TraceSink 请求级追踪写入接口（nil = 不追踪）。
 type TraceSink interface {
 	Record(s trace.Span)
@@ -395,6 +401,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// authKey 已 +1 在途计数：后续任何早退路径都必须释放
 	defer func() { g.mu.Lock(); g.inflight[kc.Key]--; g.mu.Unlock() }()
+	// 组织月度预算硬闸门（orgusage 注入且 Key 带 org 归因）：触顶 429（月初随聚合自然重置）
+	if g.billing != nil && kc.Org != "" {
+		if obs, ok := g.billing.(OrgBudgetSink); ok {
+			orgExceeded, oerr := obs.IsOrgExceeded(kc.Org)
+			if oerr == nil && orgExceeded {
+				w.Header().Set("Retry-After", "3600")
+				writeErr(w, 429, "组织月度预算已触顶（"+kc.Org+"），请联系管理员调整预算")
+				return
+			}
+		}
+	}
 	// 计费超额闸门（billing 配置且 Key 有额度记录）：超额 429
 	if g.billing != nil {
 		exceeded, berr := g.billing.IsExceeded(kc.Name)

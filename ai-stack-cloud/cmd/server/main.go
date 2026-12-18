@@ -474,6 +474,7 @@ func main() {
 		log.Fatalf("计费存储初始化: %v", err)
 	}
 	billingAdapt := &billing.SinkAdapter{Store: billingStore}
+	// orgUsageStore 在下面定义——预算回调经闭包变量，装配后再赋值（orgBudgetRef 模式）
 
 	// ---------- D2 质量评测 ----------
 	evalStore, err := evals.NewStore(st.DB)
@@ -1117,6 +1118,8 @@ func main() {
 		gw.WithMonthlyQuota(&usageMeter{db: st.DB})
 		// 计费：finish 按 usage×价格扣 Key 额度 + 请求前超额闸门
 		gw.WithBilling(billingAdapt)
+		// 组织月度预算硬闸门（orgusage.IsOrgExceeded 桥接——orgUsageStore 已在上方装配）
+		billingAdapt.OrgExceededFn = orgUsageStore.IsOrgExceeded
 		gwHotRef.gw = gw
 		// N-5 请求级 LLM trace：traceStore 挂网关（查询端点已在控制面装配）
 		ts, err := trace.NewStore(st.DB, *traceSample)
@@ -1648,6 +1651,19 @@ func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl
 				return nil, err
 			}
 			return map[string]any{"rebuilt_rows": n}, nil
+		},
+		// 组织计费：预算与账单（内部额度=计费的组织维度）
+		SetOrgBudget: func(org string, usd float64) error { return orgUsageStore.SetOrgBudget(org, usd) },
+		OrgInvoice:   func(org, month string) (any, error) { return orgUsageStore.OrgInvoiceLines(org, month) },
+		OrgBudgetStatus: func(org string) (any, error) {
+			used, err := orgUsageStore.OrgMonthUsed(org, "")
+			if err != nil {
+				return nil, err
+			}
+			exceeded, _ := orgUsageStore.IsOrgExceeded(org)
+			var budget float64
+			_ = orgUsageStore.DB.QueryRow(`SELECT COALESCE(budget_usd,0) FROM orgs WHERE name=?`, org).Scan(&budget)
+			return map[string]any{"org": org, "budget_usd": budget, "month_used_usd": used, "exceeded": exceeded, "month": time.Now().UTC().Format("2006-01")}, nil
 		},
 		// F-D1-05 零停机滚动升级
 		RollingStart: func(name, newVersion string) (any, error) {

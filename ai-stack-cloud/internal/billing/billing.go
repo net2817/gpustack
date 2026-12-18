@@ -278,7 +278,6 @@ func (s *Store) Charge(args ChargeArgs) (*Charge, error) {
 	}
 	costMu := int64(costUSD * QuotaPerUSD)
 
-
 	remain, used, unlimited, err := s.GetQuota(args.KeyName)
 	if err != nil {
 		return nil, err
@@ -288,7 +287,7 @@ func (s *Store) Charge(args ChargeArgs) (*Charge, error) {
 		if _, err := s.DB.Exec(`UPDATE key_quota SET used=used+?, updated_at=? WHERE name=?`, costMu, now(), args.KeyName); err != nil {
 			return nil, err
 		}
-			return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: -1,
+		return &Charge{CostUSD: costUSD, CostMu: costMu, RemainMu: -1,
 			CachedSavingsUSD: savings.USD, CachedRatioPct: savings.ratio}, nil
 	}
 	// 无额度记录 = 该 Key 未启用计费（与 IsExceeded 口径一致）：
@@ -350,7 +349,20 @@ func (s *Store) ChargeSink(keyName, model string, prompt, cached, completion int
 }
 
 // SinkAdapter 实现 cloudgw.BillingSink 契约（避免 cloudgw→billing 直接依赖）。
-type SinkAdapter struct{ Store *Store }
+type SinkAdapter struct {
+	Store *Store
+	// OrgExceededFn 组织月度预算闸门回调（orgusage.IsOrgExceeded 桥接；nil = 不启用）。
+	// 依赖倒置：billing 不 import orgusage，server 装配时注入。
+	OrgExceededFn func(org string) (bool, error)
+}
+
+// IsOrgExceeded 实现网关 OrgBudgetSink 接口。
+func (a *SinkAdapter) IsOrgExceeded(org string) (bool, error) {
+	if a.OrgExceededFn == nil || org == "" {
+		return false, nil
+	}
+	return a.OrgExceededFn(org)
+}
 
 // Charge 平铺参数转 ChargeArgs 后计费。
 func (a *SinkAdapter) Charge(keyName, model string, prompt, cached, completion int64) (float64, int64, bool, error) {

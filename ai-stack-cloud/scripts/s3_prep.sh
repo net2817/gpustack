@@ -1,6 +1,6 @@
 #!/bin/bash
 kubectl get secret -n prime-minio minio -o jsonpath="{.data.root-user}" | base64 -d > /tmp/s3u.txt
-kubectl get secret -n prime-minio minio -o jsonpath="{.data.${MINIO_ROOT_PASSWORD:-}}" | base64 -d > /tmp/s3p.txt
+kubectl get secret -n prime-minio minio -o jsonpath="{.data.root-password}" | base64 -d > /tmp/s3p.txt
 python3 - <<'PYIN'
 import json
 ak = open("/tmp/s3u.txt").read().strip()

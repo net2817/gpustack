@@ -3,6 +3,7 @@ package orgusage
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"ai-stack-cloud/internal/store"
 )
@@ -204,5 +205,75 @@ func TestGroups(t *testing.T) {
 	_ = ou.DB.QueryRow(`SELECT COUNT(*) FROM group_members WHERE group_name='med-eng'`).Scan(&n)
 	if n != 0 {
 		t.Fatalf("删组应连带成员关系，残留 %d", n)
+	}
+}
+
+// 组织预算：设定→月费汇总→触顶 fired 去重→IsOrgExceeded 硬闸门
+func TestOrgBudgetAndInvoice(t *testing.T) {
+	ou := newStore(t)
+	// orgs 表（users.NewStore 建——测试内直建同构）
+	if _, err := ou.DB.Exec(`CREATE TABLE IF NOT EXISTS orgs (
+		name TEXT PRIMARY KEY, display TEXT NOT NULL DEFAULT '',
+		max_gpus INTEGER NOT NULL DEFAULT 0, max_jobs INTEGER NOT NULL DEFAULT 0,
+		created_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ou.DB.Exec(`INSERT INTO orgs (name, created_at) VALUES ('med', '2026-01-01')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ou.SetOrgBudget("med", 10.0); err != nil {
+		t.Fatal(err)
+	}
+	// 当月费用 8.5（未触顶）
+	if err := ou.RecordAggregate("med", "ak-1", "r", "m", time.Now().UTC().Format("2006-01-02")+"T10:00:00Z", 100, 0, 50, false, 8.5); err != nil {
+		t.Fatal(err)
+	}
+	if exceeded, err := ou.IsOrgExceeded("med"); err != nil || exceeded {
+		t.Fatalf("8.5<10 不应触顶: %v %v", exceeded, err)
+	}
+	fired, err := ou.CheckOrgBudgets()
+	if err != nil || len(fired) != 0 {
+		t.Fatalf("未触顶 fired 应空: %d %v", len(fired), err)
+	}
+	// 加到 11 → 触顶
+	if err := ou.RecordAggregate("med", "ak-1", "r", "m", time.Now().UTC().Format("2006-01-02")+"T11:00:00Z", 100, 0, 50, false, 2.5); err != nil {
+		t.Fatal(err)
+	}
+	exceeded, err := ou.IsOrgExceeded("med")
+	if err != nil || !exceeded {
+		t.Fatalf("11≥10 应触顶: %v %v", exceeded, err)
+	}
+	fired, err = ou.CheckOrgBudgets()
+	if err != nil || len(fired) != 1 {
+		t.Fatalf("触顶应报 1 组织: %d %v", len(fired), err)
+	}
+	if fired[0].MonthUsed < 11 {
+		t.Fatalf("月费应 ≥11: %+v", fired[0])
+	}
+	// 无预算组织不触顶
+	exceeded, _ = ou.IsOrgExceeded("no-budget-org")
+	if exceeded {
+		t.Fatal("无预算组织应 false")
+	}
+	// 空组织安全
+	exceeded, _ = ou.IsOrgExceeded("")
+	if exceeded {
+		t.Fatal("空 org 应 false")
+	}
+	// 账单：两行明细+合计
+	inv, err := ou.OrgInvoiceLines("med", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inv.Lines) != 1 {
+		t.Fatalf("同 route/model 应聚合 1 行: %d", len(inv.Lines))
+	}
+	if inv.Total < 11 {
+		t.Fatalf("账单合计应 ≥11: %v", inv.Total)
+	}
+	// 历史月账单（快照语义：指定月）
+	inv2, err := ou.OrgInvoiceLines("med", "2025-01")
+	if err != nil || inv2.Total != 0 {
+		t.Fatalf("历史空月账单应 0: %v %v", inv2, err)
 	}
 }

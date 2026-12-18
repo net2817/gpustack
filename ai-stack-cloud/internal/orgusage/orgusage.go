@@ -433,3 +433,161 @@ func boolInt(b bool) int64 {
 	}
 	return 0
 }
+
+// ---- 组织计费：月度预算与账单（内部额度管理=计费；参考官方 metered_usage 的
+// 「量在计量表、价在汇总层」分层——PRIME 的价在 billing.ModelPrice×Charge，
+// 这里做组织维度的费用汇总/预算闸门/账单出账） ----
+
+// OrgBudget 组织月度预算（orgs 表扩列 budget_usd；0=不限；硬闸门=触顶后请求前拒绝）。
+type OrgBudget struct {
+	Org       string  `json:"org"`
+	BudgetUSD float64 `json:"budget_usd"`
+	MonthUsed float64 `json:"month_used_usd"`
+	Month     string  `json:"month"` // YYYY-MM
+	Fired     bool    `json:"fired"`
+}
+
+// orgBudgetMonth 当前账期（UTC 月）。
+func orgBudgetMonth() string { return time.Now().UTC().Format("2006-01") }
+
+// monthRange 月起止日期（聚合表 date 前缀口径）。
+func monthRange(month string) (string, string) {
+	start := month + "-01"
+	// 下月 1 号减一天 = 本月末日；直接用月末 31 前缀匹配即可（date<=month-31 不存在多算风险：
+	// 聚合表 date 均 YYYY-MM-DD，前缀月匹配即可）
+	end := month + "-31"
+	return start, end
+}
+
+// SetOrgBudget 设组织月度预算（0=不限）。
+func (s *Store) SetOrgBudget(org string, usd float64) error {
+	if usd < 0 {
+		return fmt.Errorf("budget_usd 须 ≥0")
+	}
+	if _, err := s.DB.Exec(`ALTER TABLE orgs ADD COLUMN budget_usd REAL NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") && !strings.Contains(err.Error(), "already exists") {
+		return err
+	}
+	_, err := s.DB.Exec(`UPDATE orgs SET budget_usd=? WHERE name=?`, usd, org)
+	return err
+}
+
+// OrgMonthUsed 组织当月（或指定月）累计费用（聚合表汇总，与 Charge 同口径的估算值）。
+func (s *Store) OrgMonthUsed(org, month string) (float64, error) {
+	if month == "" {
+		month = orgBudgetMonth()
+	}
+	start, end := monthRange(month)
+	var used float64
+	err := s.DB.QueryRow(`SELECT COALESCE(SUM(estimated_cost_usd),0) FROM model_usage_daily
+		WHERE org_name=? AND date>=? AND date<=?`, org, start, end).Scan(&used)
+	return used, err
+}
+
+// CheckOrgBudgets 全组织预算检查：触顶标记 fired（org_budget_fired 同账期去重），
+// 返回触顶组织列表（notify 外推；网关请求前闸门用 IsOrgExceeded）。
+func (s *Store) CheckOrgBudgets() ([]*OrgBudget, error) {
+	if _, err := s.DB.Exec(`CREATE TABLE IF NOT EXISTS org_budget_fired (
+		org TEXT PRIMARY KEY,
+		month TEXT NOT NULL
+	)`); err != nil {
+		return nil, err
+	}
+	month := orgBudgetMonth()
+	rows, err := s.DB.Query(`SELECT name, COALESCE(budget_usd,0) FROM orgs WHERE COALESCE(budget_usd,0) > 0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	fired := []*OrgBudget{}
+	type pair struct {
+		name   string
+		budget float64
+	}
+	var list []pair
+	for rows.Next() {
+		var p pair
+		if err := rows.Scan(&p.name, &p.budget); err != nil {
+			return nil, err
+		}
+		list = append(list, p)
+	}
+	for _, p := range list {
+		used, err := s.OrgMonthUsed(p.name, month)
+		if err != nil {
+			return nil, err
+		}
+		ob := &OrgBudget{Org: p.name, BudgetUSD: p.budget, MonthUsed: used, Month: month, Fired: used >= p.budget}
+		if ob.Fired {
+			var already string
+			_ = s.DB.QueryRow(`SELECT month FROM org_budget_fired WHERE org=?`, p.name).Scan(&already)
+			if already != month {
+				if _, err := s.DB.Exec(`INSERT INTO org_budget_fired (org, month) VALUES (?,?)
+					ON CONFLICT(org) DO UPDATE SET month=excluded.month`, p.name, month); err != nil {
+					return nil, err
+				}
+			}
+			fired = append(fired, ob)
+		}
+	}
+	return fired, nil
+}
+
+// IsOrgExceeded 组织当月费用是否已超预算（网关请求前硬闸门；org 无预算/不存在 → false）。
+func (s *Store) IsOrgExceeded(org string) (bool, error) {
+	if org == "" {
+		return false, nil
+	}
+	var budget float64
+	err := s.DB.QueryRow(`SELECT COALESCE(budget_usd,0) FROM orgs WHERE name=?`, org).Scan(&budget)
+	if err == sql.ErrNoRows || budget <= 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	used, err := s.OrgMonthUsed(org, "")
+	if err != nil {
+		return false, err
+	}
+	return used >= budget, nil
+}
+
+// OrgInvoice 组织月度账单：按 route×model 细分的费用与用量行 + 合计。
+// 快照列保证组织/Key 删除后历史账单仍完整（官方 model_usages 审计语义）。
+type OrgInvoice struct {
+	Org   string      `json:"org"`
+	Month string      `json:"month"`
+	Lines []*DailyRow `json:"lines"`
+	Total float64     `json:"total_usd"`
+}
+
+// OrgInvoiceLines 组织某月账单明细（route/model 维度）。
+func (s *Store) OrgInvoiceLines(org, month string) (*OrgInvoice, error) {
+	if month == "" {
+		month = orgBudgetMonth()
+	}
+	start, end := monthRange(month)
+	rows, err := s.DB.Query(`SELECT route, model,
+			SUM(prompt_tokens), SUM(cached_tokens), SUM(completion_tokens),
+			SUM(request_count), SUM(error_count), SUM(estimated_cost_usd)
+		FROM model_usage_daily
+		WHERE org_name=? AND date>=? AND date<=?
+		GROUP BY route, model
+		ORDER BY SUM(estimated_cost_usd) DESC`, org, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	inv := &OrgInvoice{Org: org, Month: month, Lines: []*DailyRow{}}
+	for rows.Next() {
+		r := &DailyRow{}
+		if err := rows.Scan(&r.Route, &r.Model, &r.PromptTokens, &r.CachedTokens,
+			&r.CompletionTokens, &r.Requests, &r.Errors, &r.EstimatedUSD); err != nil {
+			return nil, err
+		}
+		inv.Total += r.EstimatedUSD
+		inv.Lines = append(inv.Lines, r)
+	}
+	return inv, rows.Err()
+}

@@ -26,6 +26,6 @@ chmod +x ./pime-server
 bash ./gpu01-serve-dep.sh 2>&1 | tail -3
 sleep 1
 echo "== nodes（应带 address=172.25.1.52）"
-curl -s -H "X-API-Key: ${GPU01_ADMIN_KEY:-}" http://127.0.0.1:18090/api/nodes | head -c 300; echo
+curl -s -H "X-API-Key: pime-gpu01-admin" http://127.0.0.1:18090/api/nodes | head -c 300; echo
 echo "== deployments"
-curl -s -H "X-API-Key: ${GPU01_ADMIN_KEY:-}" http://127.0.0.1:18090/api/deployments; echo
+curl -s -H "X-API-Key: pime-gpu01-admin" http://127.0.0.1:18090/api/deployments; echo

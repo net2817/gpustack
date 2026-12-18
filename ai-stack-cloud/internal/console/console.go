@@ -59,6 +59,10 @@ type Deps struct {
 	DeleteGroup     func(name string) error
 	UsageReport     func(query string) (any, error)
 	UsageRebuild    func() (any, error)
+	// 组织计费：预算/账单（内部额度管理=计费的组织维度）
+	SetOrgBudget    func(org string, usd float64) error
+	OrgInvoice      func(org, month string) (any, error)
+	OrgBudgetStatus func(org string) (any, error)
 	UpdateOrg       func(name string, maxGpus, maxJobs int) error
 	DeleteOrg       func(name string) error
 
@@ -532,6 +536,24 @@ func (c *Console) handleGet(w http.ResponseWriter, r *http.Request, key string) 
 		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/groups")
 		v, err := c.deps.ListGroups(org)
 		c.ok(w, key, "orgs.groups.list", v, err)
+	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/invoice"):
+		// GET 组织月度账单（?month=YYYY-MM，空=当月）
+		if c.deps.OrgInvoice == nil {
+			errMsg(w, 501, "组织账单未启用（server 未注入 orgusage）")
+			return
+		}
+		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/invoice")
+		v, err := c.deps.OrgInvoice(org, r.URL.Query().Get("month"))
+		c.ok(w, key, "orgs.invoice", v, err)
+	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/budget"):
+		// GET 组织预算状态（当月已用/预算/是否触顶）
+		if c.deps.OrgBudgetStatus == nil {
+			errMsg(w, 501, "组织预算未启用（server 未注入 orgusage）")
+			return
+		}
+		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/budget")
+		v, err := c.deps.OrgBudgetStatus(org)
+		c.ok(w, key, "orgs.budget.get", v, err)
 	case path == "evals":
 		if c.deps.ListEvals == nil {
 			errMsg(w, 501, "评测未启用（server 未注入 evals）")
@@ -772,6 +794,22 @@ func (c *Console) handleMutate(w http.ResponseWriter, r *http.Request, key strin
 		body := readAll(r)
 		v, err := c.deps.CreateOrg(body)
 		c.mutJSON(w, r, key, "orgs.create", string(body), v, err)
+	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/budget"):
+		// POST 设置组织月度预算 {budget_usd}（0=不限）
+		if c.deps.SetOrgBudget == nil {
+			errMsg(w, 501, "组织预算未启用（server 未注入 orgusage）")
+			return
+		}
+		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/budget")
+		var body struct {
+			BudgetUSD float64 `json:"budget_usd"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			errMsg(w, 400, "body 应为 {budget_usd}: "+err.Error())
+			return
+		}
+		err := c.deps.SetOrgBudget(org, body.BudgetUSD)
+		c.mut(w, r, key, "orgs.budget.set", fmt.Sprintf("org=%s budget_usd=%.2f", org, body.BudgetUSD), err)
 	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/members"):
 		// POST 加成员 / DELETE 移除（orgs/<org>/members）
 		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/members")

@@ -20,6 +20,9 @@ func TestOrgUsageEndpoints(t *testing.T) {
 		{"DELETE", "/api/groups/med-eng"},
 		{"GET", "/api/usage/report"},
 		{"POST", "/api/usage/rebuild"},
+		{"POST", "/api/orgs/med/budget"},
+		{"GET", "/api/orgs/med/budget"},
+		{"GET", "/api/orgs/med/invoice"},
 	} {
 		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
 		r.Header.Set("X-API-Key", "admin-key-1")
@@ -41,6 +44,13 @@ func TestOrgUsageEndpoints(t *testing.T) {
 		return []map[string]any{{"date": "2026-12-18", "requests": 3}}, nil
 	}
 	c.deps.UsageRebuild = func() (any, error) { return map[string]int64{"rebuilt_rows": 5}, nil }
+	c.deps.SetOrgBudget = func(org string, usd float64) error { return nil }
+	c.deps.OrgBudgetStatus = func(org string) (any, error) {
+		return map[string]any{"org": org, "budget_usd": 10.0, "month_used_usd": 8.5, "exceeded": false}, nil
+	}
+	c.deps.OrgInvoice = func(org, month string) (any, error) {
+		return map[string]any{"org": org, "month": month, "total_usd": 8.5}, nil
+	}
 
 	do := func(method, path, body string) (int, string) {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -80,5 +90,17 @@ func TestOrgUsageEndpoints(t *testing.T) {
 	code, body = do("POST", "/api/usage/rebuild", "")
 	if code != 200 || !strings.Contains(body, "rebuilt_rows") {
 		t.Errorf("usage/rebuild 应 200，得到 %d: %s", code, body)
+	}
+	code, body = do("POST", "/api/orgs/med/budget", `{"budget_usd":10}`)
+	if code != 200 {
+		t.Errorf("budget 设置应 200，得到 %d: %s", code, body)
+	}
+	code, body = do("GET", "/api/orgs/med/budget", "")
+	if code != 200 || !strings.Contains(body, "budget_usd") {
+		t.Errorf("budget 状态应 200，得到 %d: %s", code, body)
+	}
+	code, body = do("GET", "/api/orgs/med/invoice?month=2026-12", "")
+	if code != 200 || !strings.Contains(body, "total_usd") {
+		t.Errorf("invoice 应 200，得到 %d: %s", code, body)
 	}
 }
