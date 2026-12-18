@@ -59,7 +59,7 @@ type Deps struct {
 	DeleteGroup     func(name string) error
 	UsageReport     func(query string) (any, error)
 	UsageRebuild    func() (any, error)
-	// 组织计费：预算/账单（内部额度管理=计费的组织维度）
+	// 组织计费：预算/费用汇总（内部额度管理=计费；不做发票/正式出账）
 	SetOrgBudget    func(org string, usd float64) error
 	OrgInvoice      func(org, month string) (any, error)
 	OrgBudgetStatus func(org string) (any, error)
@@ -537,7 +537,7 @@ func (c *Console) handleGet(w http.ResponseWriter, r *http.Request, key string) 
 		v, err := c.deps.ListGroups(org)
 		c.ok(w, key, "orgs.groups.list", v, err)
 	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/invoice"):
-		// GET 组织月度账单（?month=YYYY-MM，空=当月）
+		// GET 组织月度费用汇总（内部对账视图，非发票；?month=YYYY-MM，空=当月）
 		if c.deps.OrgInvoice == nil {
 			errMsg(w, 501, "组织账单未启用（server 未注入 orgusage）")
 			return

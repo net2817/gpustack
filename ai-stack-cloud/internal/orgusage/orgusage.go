@@ -558,8 +558,9 @@ func (s *Store) IsOrgExceeded(org string) (bool, error) {
 	return used >= budget, nil
 }
 
-// OrgInvoice 组织月度账单：按 route×model 细分的费用与用量行 + 合计。
-// 快照列保证组织/Key 删除后历史账单仍完整（官方 model_usages 审计语义）。
+// OrgInvoice 组织月度费用汇总：按 route×model 细分的费用与用量行 + 合计。
+// 口径（用户决策 2026-12-19）：内部额度管理不做发票/正式出账——这是给管理员看的
+// 内部费用对账视图；快照列保证组织/Key 删除后历史汇总仍完整（官方 model_usages 审计语义）。
 type OrgInvoice struct {
 	Org   string      `json:"org"`
 	Month string      `json:"month"`
