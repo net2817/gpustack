@@ -11,6 +11,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+
+	"gopkg.in/yaml.v3"
 )
 
 // AutoscalePolicy 单部署自动扩缩策略。
@@ -55,6 +57,19 @@ func normalizeAutoscale(p *AutoscalePolicy) error {
 		p.CooldownS = 600 // PRD：缩容冷却 ≥10min（硬性）
 	}
 	return nil
+}
+
+// ParseAutoscalePolicy YAML → AutoscalePolicy（F-D1-02 清单内联 autoscale 段）。
+// 未知字段忽略；经 normalizeAutoscale 校验（cooldown 硬性 ≥600s 等语义一致）。
+func ParseAutoscalePolicy(raw []byte) (AutoscalePolicy, error) {
+	var p AutoscalePolicy
+	if err := yaml.Unmarshal(raw, &p); err != nil {
+		return p, fmt.Errorf("autoscale 段解析失败: %w", err)
+	}
+	if err := normalizeAutoscale(&p); err != nil {
+		return p, err
+	}
+	return p, nil
 }
 
 // SetAutoscale 写入/更新策略（enabled=false 也可存，方便下次启用）。

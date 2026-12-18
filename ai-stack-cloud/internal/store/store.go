@@ -86,5 +86,9 @@ CREATE TABLE IF NOT EXISTS projects (
 	if _, err := s.DB.Exec(`ALTER TABLE nodes ADD COLUMN address TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		return err
 	}
+	// 旧库补列（幂等）：jobs.access_token（2026-12-18：F-T-03 训练环境默认 token 鉴权）
+	if _, err := s.DB.Exec(`ALTER TABLE jobs ADD COLUMN access_token TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
 	return nil
 }

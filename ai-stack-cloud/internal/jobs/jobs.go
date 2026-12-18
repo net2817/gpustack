@@ -42,6 +42,11 @@ type Spec struct {
 	Dataset  string `yaml:"dataset" json:"dataset"`
 	Command  string `yaml:"command" json:"command"`     // train 启动命令
 	MaxRetry int    `yaml:"max_retry" json:"max_retry"` // train 失败自动重试（默认 1）
+	// F-T-03 训练环境默认安全（N1，对标 Ray 2.61 默认值收紧）：
+	//   dev/train 环境默认生成 access token——查询日志/SSH 元数据必须带 token；
+	//   InsecureAuth=true 显式关闭（旧配置迁移开关，清单里写明才放行）。
+	InsecureAuth bool   `yaml:"insecure_auth" json:"insecure_auth,omitempty"` // 显式关闭 token 鉴权（默认 false=开启）
+	AuthToken    string `yaml:"-" json:"auth_token,omitempty"` // 运行时生成/读取（凭据面，不入 YAML）
 }
 
 // ParseSpec 解析 YAML。
@@ -110,6 +115,7 @@ type liveState struct {
 	nodes    []string
 	lastAct  time.Time // dev: 最后活跃时间（空闲回收）
 	attempts int
+	token    string // F-T-03 环境访问 token（空=InsecureAuth 关闭了鉴权）
 }
 
 // NewManager 创建。
@@ -186,10 +192,16 @@ func (m *Manager) start(jobID string, spec *Spec, raw string) error {
 		return fmt.Errorf("拉起失败: %w", err)
 	}
 	att := m.attempts(jobID) // 先取（attempts 内部加锁，不能在持锁区调用）
+	// F-T-03 默认 token：除显式 insecure_auth 外一律生成（dev SSH 与 train 日志共用）
+	var token string
+	if !spec.InsecureAuth {
+		token = newToken()
+		spec.AuthToken = token
+	}
 	m.mu.Lock()
 	m.live[jobID] = &liveState{
 		spec: spec, handles: handles, sshAddr: sshAddr, nodes: nodes,
-		lastAct: m.NowFn(), attempts: att,
+		lastAct: m.NowFn(), attempts: att, token: token,
 	}
 	m.mu.Unlock()
 	// 运行记账回公平队列（F-C03/C10：配额以运行数为准）
@@ -289,7 +301,54 @@ func (m *Manager) bumpAttempts(jobID string) int {
 
 func (m *Manager) persist(jobID string, spec *Spec, status, raw string) error {
 	e := queue.Entry{ID: jobID, Project: spec.Project, Class: spec.Kind, GPUs: spec.GPUs * spec.Nodes}
-	return m.Q.PersistJob(e, status, raw)
+	if err := m.Q.PersistJob(e, status, raw); err != nil {
+		return err
+	}
+	// F-T-03：token 随任务状态落库（日志鉴权重启后仍可校验）
+	if spec.AuthToken != "" {
+		_, _ = m.DB.Exec(`UPDATE jobs SET access_token=? WHERE id=?`, spec.AuthToken, jobID)
+	}
+	return nil
+}
+
+// newToken 环境访问 token（128bit hex）。
+func newToken() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// Authorize F-T-03 鉴权判定：token 模式下 token 必须匹配；InsecureAuth 恒通过。
+func (m *Manager) Authorize(jobID, token string) error {
+	var stored, insecureYAML string
+	err := m.DB.QueryRow(`SELECT yaml FROM jobs WHERE id=?`, jobID).Scan(&insecureYAML)
+	if err == sql.ErrNoRows {
+		return fmt.Errorf("任务 %s 不存在", jobID)
+	}
+	if err != nil {
+		return err
+	}
+	if sp, perr := ParseSpec([]byte(insecureYAML)); perr == nil {
+		if sp.InsecureAuth {
+			return nil // 显式关闭（旧配置迁移开关，清单声明才放行）
+		}
+	}
+	m.mu.Lock()
+	if st, ok := m.live[jobID]; ok {
+		stored = st.token
+	}
+	m.mu.Unlock()
+	if stored == "" {
+		// 历史任务（token 机制前创建）无 token——保持可读（向后兼容），新任务一律有
+		return nil
+	}
+	if token == "" {
+		return fmt.Errorf("缺少访问 token（F-T-03 默认鉴权；任务清单设 insecure_auth: true 可显式关闭）")
+	}
+	if token != stored {
+		return fmt.Errorf("访问 token 无效")
+	}
+	return nil
 }
 
 // SSHAddr 返回可 SSH 连接串（dev 环境验收：提交后 5 分钟内拿到）。
@@ -416,6 +475,12 @@ func (m *Manager) Get(jobID string) (map[string]any, error) {
 		out["nodes"] = st.nodes
 		out["handles"] = st.handles
 		out["attempts"] = st.attempts
+		if st.token != "" {
+			out["auth"] = "token"                        // 鉴权开启标记（提交者凭此知道要带 token）
+			out["auth_token"] = st.token                 // 凭据面：提交者查询自己任务时取走
+		} else {
+			out["auth"] = "insecure"                     // 显式关闭（yaml 声明 insecure_auth）
+		}
 	}
 	m.mu.Unlock()
 	return out, nil

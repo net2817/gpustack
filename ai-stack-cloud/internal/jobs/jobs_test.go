@@ -309,3 +309,73 @@ func TestSubmitThroughQuota(t *testing.T) {
 	}
 	_ = id1
 }
+
+// ---- F-T-03 训练环境默认安全（N1，P0）：默认 token、越权拒绝、显式关闭 ----
+
+// 默认（无 insecure_auth）：任务运行即有 token；正确 token 通过、无/错 token 拒绝。
+func TestTokenAuth_DefaultOn(t *testing.T) {
+	m, _ := setup(t)
+	id, _, err := m.Submit([]byte(devYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := m.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g["auth"] != "token" {
+		t.Fatalf("默认应 token 鉴权: %v", g["auth"])
+	}
+	tok, _ := g["auth_token"].(string)
+	if tok == "" {
+		t.Fatal("应生成 auth_token")
+	}
+	// 正确 token
+	if err := m.Authorize(id, tok); err != nil {
+		t.Fatalf("正确 token 应通过: %v", err)
+	}
+	// 无 token
+	if err := m.Authorize(id, ""); err == nil {
+		t.Fatal("无 token 应拒绝")
+	}
+	// 错 token
+	if err := m.Authorize(id, tok+"x"); err == nil {
+		t.Fatal("错 token 应拒绝")
+	}
+	// token 落库（重启后可校验）
+	var stored string
+	if err := m.DB.QueryRow(`SELECT access_token FROM jobs WHERE id=?`, id).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != tok {
+		t.Fatalf("token 应落库: %s ≠ %s", stored, tok)
+	}
+}
+
+// 显式 insecure_auth: true：恒通过（旧配置迁移开关）。
+func TestTokenAuth_InsecureExplicitOff(t *testing.T) {
+	m, _ := setup(t)
+	yaml := strings.Replace(devYAML, "kind: dev", "kind: dev\ninsecure_auth: true", 1)
+	id, _, err := m.Submit([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _ := m.Get(id)
+	if g["auth"] != "insecure" {
+		t.Fatalf("显式关闭应标记 insecure: %v", g["auth"])
+	}
+	if err := m.Authorize(id, ""); err != nil {
+		t.Fatalf("insecure 应恒通过: %v", err)
+	}
+	if err := m.Authorize(id, "whatever"); err != nil {
+		t.Fatalf("insecure 应恒通过: %v", err)
+	}
+}
+
+// token 不存在任务 / 不存在任务拒绝（信息一致，不泄漏差异）。
+func TestTokenAuth_UnknownJob(t *testing.T) {
+	m, _ := setup(t)
+	if err := m.Authorize("job-nonexistent", "x"); err == nil {
+		t.Fatal("不存在任务应拒绝")
+	}
+}

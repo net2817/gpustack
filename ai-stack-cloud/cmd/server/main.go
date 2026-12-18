@@ -39,6 +39,7 @@ import (
 	"ai-stack-cloud/internal/lora"
 	"ai-stack-cloud/internal/modelctl"
 	"ai-stack-cloud/internal/monitor"
+	"ai-stack-cloud/internal/manifest"
 	"ai-stack-cloud/internal/node"
 	"ai-stack-cloud/internal/otelmap"
 	"ai-stack-cloud/internal/notify"
@@ -984,6 +985,66 @@ func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl
 			go func() { _ = depCtrl.Reconcile() }()
 			return depCtrl.Store.Get(d.Spec.Name)
 		},
+		ApplyManifest: func(raw []byte) (any, error) {
+			// F-D1-02：清单 → 编排计划 → 执行（modelctl/deployment 经 deps 语义对齐）
+			mf, err := manifest.Parse(raw)
+			if err != nil {
+				return nil, err
+			}
+			ex := manifest.Executor{
+				ModelExists: func(name, version string) (bool, error) {
+					_, err := repo.Get(name, version)
+					return err == nil, nil
+				},
+				ImportModel: func(mraw []byte) error {
+					meta := modelctl.Metadata{}
+					if err := json.Unmarshal(mraw, &meta); err != nil {
+						return err
+					}
+					if mf.Model.VerifyKey != "" {
+						// F-D1-01 联动：清单声明验签公钥 → 该模型导入强制验签
+						// （buildConsole 无 modelPool flag——从 repo.PoolDir 取，同一池路径）
+						r := modelctl.NewRepo(db, repo.PoolDir)
+						r.VerifyPubKey = mf.Model.VerifyKey
+						_, err := r.Import(meta)
+						if err != nil && strings.Contains(err.Error(), "已存在") {
+							return nil
+						}
+						return err
+					}
+					if _, err := repo.Import(meta); err != nil && strings.Contains(err.Error(), "已存在") {
+						return nil
+					}
+					return err
+				},
+				CreateDeployment: func(draw []byte) error {
+					var sp deployment.Spec
+					if err := json.Unmarshal(draw, &sp); err != nil {
+						return err
+					}
+					d, err := depCtrl.Store.Create(sp)
+					if err != nil {
+						return err
+					}
+					go func() { _ = depCtrl.Reconcile() }()
+					_, err = depCtrl.Store.Get(d.Spec.Name)
+					return err
+				},
+				SetAutoscale: func(name string, araw []byte) error {
+					pol, err := deployment.ParseAutoscalePolicy(araw)
+					if err != nil {
+						return err
+					}
+					pol.Deployment = name
+					return depCtrl.Store.SetAutoscale(pol)
+				},
+			}
+			plan, err := mf.Apply(ex)
+			if err != nil {
+				return map[string]any{"ok": false, "plan": planSteps(plan), "error": err.Error()}, err
+			}
+			return map[string]any{"ok": true, "plan": planSteps(plan), "audit": plan.AuditMsg}, nil
+		},
 		DeleteDeployment: func(name string) error { return depCtrl.DeleteDeployment(name) },
 		ScaleDeployment: func(name string, replicas int) (any, error) {
 			d, err := depCtrl.Store.Get(name)
@@ -1053,7 +1114,13 @@ func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl
 			return out, nil
 		},
 		GetJob:         func(id string) (any, error) { return mgr.Get(id) },
-		JobLogs:        func(id string, tail int) (string, error) { return mgr.Logs(id, tail) },
+		JobLogs: func(id, token string, tail int) (string, error) {
+			// F-T-03：环境日志默认 token 鉴权（授权失败 403；不泄漏任务存在性差异）
+			if err := mgr.Authorize(id, token); err != nil {
+				return "", err
+			}
+			return mgr.Logs(id, tail)
+		},
 		UsageByProject: func(project string) (any, error) { return q.ProjectUsage(project) },
 		UsageByKey:     func(key string) (any, error) { return usageByKey(db, key) },
 	})
@@ -1235,4 +1302,12 @@ type logWeights struct{ route string }
 func (logWeights) SetWeights(route, newModel string, newWeight, oldWeight int) error {
 	log.Printf("[release] 权重推进（占位，网关未配置） %s: new=%d%% old=%d%%", route, newWeight, oldWeight)
 	return nil
+}
+
+// planSteps F-D1-02：编排计划步序列（JSON 友好）。
+func planSteps(p *manifest.Plan) []string {
+	if p == nil {
+		return nil
+	}
+	return p.Steps
 }

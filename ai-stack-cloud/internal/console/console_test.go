@@ -46,7 +46,7 @@ func depsFor(t *testing.T) (*Console, *[]string) {
 			return map[string]any{"id": "job-new"}, nil
 		},
 		GetJob:  func(id string) (any, error) { return map[string]any{"id": id}, nil },
-		JobLogs: func(id string, tail int) (string, error) { return "log line", nil },
+		JobLogs: func(id, token string, tail int) (string, error) { return "log line", nil },
 		UsageByProject: func(project string) (any, error) {
 			return map[string]int64{"requests": 42}, nil
 		},

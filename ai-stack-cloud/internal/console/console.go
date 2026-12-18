@@ -61,7 +61,7 @@ type Deps struct {
 	ListJobs       func() (any, error)
 	SubmitJob      func(raw []byte) (any, error)
 	GetJob         func(id string) (any, error)
-	JobLogs        func(id string, tail int) (string, error)
+	JobLogs        func(id, token string, tail int) (string, error)
 	UsageByProject func(project string) (any, error)
 	UsageByKey     func(key string) (any, error)
 
@@ -119,6 +119,8 @@ type Deps struct {
 	// Deployment 对象（可选：未注入时对应端点回 501；模型 × 副本 × 后端参数，与模型解耦）
 	ListDeployments   func() (any, error)
 	CreateDeployment  func(raw []byte) (any, error)
+	// ApplyManifest F-D1-02 部署清单编排（raw=YAML 清单原文；返回计划与结果）
+	ApplyManifest func(raw []byte) (any, error)
 	DeleteDeployment  func(name string) error
 	ScaleDeployment   func(name string, replicas int) (any, error)
 	RestartDeployment func(name string) (any, error)
@@ -404,7 +406,12 @@ func (c *Console) handleGet(w http.ResponseWriter, r *http.Request, key string) 
 	case strings.HasPrefix(path, "jobs/"):
 		id := strings.TrimPrefix(path, "jobs/")
 		if strings.HasSuffix(id, "/logs") {
-			v, err := c.deps.JobLogs(strings.TrimSuffix(id, "/logs"), 200)
+			// F-T-03：dev/train 环境日志默认 token 鉴权（?token= 或 X-Job-Token 头）
+			token := r.URL.Query().Get("token")
+			if token == "" {
+				token = r.Header.Get("X-Job-Token")
+			}
+			v, err := c.deps.JobLogs(strings.TrimSuffix(id, "/logs"), token, 200)
 			c.okText(w, key, "jobs.logs", v, err)
 			return
 		}
@@ -882,6 +889,19 @@ func (c *Console) handleMutate(w http.ResponseWriter, r *http.Request, key strin
 		body := readAll(r)
 		v, err := c.deps.CreateDeployment(body)
 		c.mutJSON(w, r, key, "deployments.create", string(body), v, err)
+	case path == "manifests":
+		// F-D1-02 部署清单：一个 YAML 声明模型×引擎×资源×路由，提交→编排（审计含原文摘要）
+		if c.deps.ApplyManifest == nil {
+			errMsg(w, 501, "清单编排未启用（server 未注入 manifest）")
+			return
+		}
+		body := readAll(r)
+		v, err := c.deps.ApplyManifest(body)
+		audit := string(body)
+		if len(audit) > 300 {
+			audit = audit[:300] + "…"
+		}
+		c.mutJSON(w, r, key, "manifests.apply", audit, v, err)
 	case strings.HasPrefix(path, "deployments/"):
 		rest := strings.TrimPrefix(path, "deployments/")
 		switch {
