@@ -47,6 +47,8 @@ type Spec struct {
 	//   InsecureAuth=true 显式关闭（旧配置迁移开关，清单里写明才放行）。
 	InsecureAuth bool   `yaml:"insecure_auth" json:"insecure_auth,omitempty"` // 显式关闭 token 鉴权（默认 false=开启）
 	AuthToken    string `yaml:"-" json:"auth_token,omitempty"` // 运行时生成/读取（凭据面，不入 YAML）
+	// F-T-05/F-T-02 训练指标与容错策略（N4 内联段；nil=默认通路）
+	TrainMetrics *TrainMetricsSpec `yaml:"train_metrics,omitempty" json:"train_metrics,omitempty"`
 }
 
 // ParseSpec 解析 YAML。
@@ -252,6 +254,10 @@ func TrainEnv(spec *Spec, assignedNodes []string, rank int) map[string]string {
 	if spec.Dataset != "" {
 		env["PIME_DATASET"] = spec.Dataset
 		env["PIME_DATASET_PATH"] = "/workspace/dataset" // Launcher 挂载点（N-8 实现对齐此约定）
+	}
+	// F-T-05/F-T-02：训练指标通路 + checkpoint 策略注入
+	for k, v := range MetricsEnvFor(spec, spec.Name) {
+		env[k] = v
 	}
 	return env
 }

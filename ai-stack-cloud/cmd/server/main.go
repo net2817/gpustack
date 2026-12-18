@@ -18,6 +18,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -537,33 +538,57 @@ func main() {
 
 	// F-D1-04 评测门禁 hook：发布单 gates.min_pass_rate>0 时步进前自动跑评测集
 	// （数据集=PIME_RELEASE_EVAL_DATASET JSONL 路径；未配则 hook 返回错误=门禁失败，不盲推）
-	if evalDatasetPath := envOr("PIME_RELEASE_EVAL_DATASET", ""); evalDatasetPath != "" {
-		releaseOrch.EvalHook = func(route, newModel string) (float64, error) {
-			raw, err := os.ReadFile(evalDatasetPath)
-			if err != nil {
-				return 0, fmt.Errorf("评测集读取 %s: %w", evalDatasetPath, err)
-			}
-			var ds evals.Dataset
-			if err := json.Unmarshal(raw, &ds); err != nil {
-				return 0, fmt.Errorf("评测集解析: %w", err)
-			}
-			if len(ds.Cases) == 0 {
-				return 0, fmt.Errorf("评测集为空")
-			}
-			// 评测对象=发布的新模型（路由名；网关出口语义）
-			res, err := evalRunner.Run(context.Background(), 0, evalStore, evals.Config{
-				Endpoint: evCfg.Endpoint, APIKey: evCfg.APIKey, Model: route,
-				JudgeEndpoint: evCfg.JudgeEndpoint, JudgeModel: evCfg.JudgeModel,
-				Concurrency: 2,
-			}, ds)
-			if err != nil {
-				return 0, err
-			}
-			log.Printf("[release-eval] route=%s model=%s pass_rate=%.1f%% judged=%d/%d",
-				route, newModel, res.PassRate, res.Judged, res.Total)
-			return res.PassRate, nil
+	// F-D1-04/F-D7-04 评测门禁：评测集清单（通用集 + 行业集，各带独立阈值）——
+	// PIME_RELEASE_EVAL_DATASETS=<json>：[{"path":"medical-qa.jsonl","type":"medical","min_pass_rate":70},...]
+	// 向后兼容：PIME_RELEASE_EVAL_DATASET 单路径 = 通用集（min_pass_rate 用 gates.MinPassRate）。
+	// 任一集不达标 → 步进回滚（验收：医疗 LoRA 发布前行业集门禁生效）。
+	evalSets := []evalSetSpec{}
+	if multi := envOr("PIME_RELEASE_EVAL_DATASETS", ""); multi != "" {
+		if err := json.Unmarshal([]byte(multi), &evalSets); err != nil {
+			log.Fatalf("PIME_RELEASE_EVAL_DATASETS 解析: %v", err)
 		}
-		log.Printf("发布评测门禁已启用（F-D1-04）：评测集=%s", evalDatasetPath)
+	} else if single := envOr("PIME_RELEASE_EVAL_DATASET", ""); single != "" {
+		evalSets = append(evalSets, evalSetSpec{Path: single, Type: "general"})
+	}
+	if len(evalSets) > 0 {
+		releaseOrch.EvalHook = func(route, newModel string) (float64, error) {
+			minOverall := 100.0
+			for _, es := range evalSets {
+				raw, err := os.ReadFile(es.Path)
+				if err != nil {
+					return 0, fmt.Errorf("评测集[%s]读取 %s: %w", es.Type, es.Path, err)
+				}
+				var ds evals.Dataset
+				if err := json.Unmarshal(raw, &ds); err != nil {
+					return 0, fmt.Errorf("评测集[%s]解析: %w", es.Type, err)
+				}
+				if len(ds.Cases) == 0 {
+					return 0, fmt.Errorf("评测集[%s]为空", es.Type)
+				}
+				res, err := evalRunner.Run(context.Background(), 0, evalStore, evals.Config{
+					Endpoint: evCfg.Endpoint, APIKey: evCfg.APIKey, Model: route,
+					JudgeEndpoint: evCfg.JudgeEndpoint, JudgeModel: evCfg.JudgeModel,
+					Concurrency: 2,
+				}, ds)
+				if err != nil {
+					return 0, fmt.Errorf("评测集[%s]执行: %w", es.Type, err)
+				}
+				threshold := es.MinPassRate
+				if threshold == 0 {
+					threshold = 80 // 清单未带阈值用默认 80
+				}
+				log.Printf("[release-eval] route=%s model=%s set=%s(%s) pass_rate=%.1f%% threshold=%.1f%% judged=%d/%d",
+					route, newModel, es.Path, es.Type, res.PassRate, threshold, res.Judged, res.Total)
+				if res.PassRate < threshold {
+					return 0, fmt.Errorf("评测集[%s] pass_rate %.1f%% < %.1f%%", es.Type, res.PassRate, threshold)
+				}
+				if res.PassRate < minOverall {
+					minOverall = res.PassRate
+				}
+			}
+			return minOverall, nil // 全部通过 → 返回最低集分数（保守口径进观察窗）
+		}
+		log.Printf("发布评测门禁已启用（F-D1-04/F-D7-04）：评测集 %d 个", len(evalSets))
 	} // F-OB-03 评测-监控闭环（N2）：在线评测周期闭环（PIME_EVAL_LOOP_MODEL/HOURS/RATE 配置；
 	// model 空=关闭）——线上采样回流 → LLM-as-Judge → pass_rate 进 monitor 时序
 	started := startEvalLoop(evalLoopConfig{
@@ -576,6 +601,46 @@ func main() {
 	if started {
 		log.Printf("在线评测闭环已启动（F-OB-03）：pass_rate 进 monitor 时序")
 	}
+
+	// F-T-05 训练指标采集（N4）：60s ticker 扫描运行中 train 任务的 metrics 文件
+	// → train.loss/<job> 等三序列 → 训练任务页曲线（60s 级刷新，PRD 验收）。
+	// docker 形态：经 docker exec cat 容器内 JSONL（launcher 注入
+	// PIME_TRAIN_METRICS_PATH=/workspace/train_metrics.jsonl）；k8s 形态/远端节点
+	// 采集列 GPU 窗口联测。
+	go func() {
+		tk := time.NewTicker(60 * time.Second)
+		defer tk.Stop()
+		for range tk.C {
+			rows, err := st.DB.Query(`SELECT id FROM jobs WHERE status='running' AND kind='train'`)
+			if err != nil {
+				continue
+			}
+			var ids []string
+			for rows.Next() {
+				var id string
+				if rows.Scan(&id) == nil {
+					ids = append(ids, id)
+				}
+			}
+			rows.Close()
+			for _, id := range ids {
+				out, err := exec.Command("docker", "exec", "pime-job-"+id, "cat", "/workspace/train_metrics.jsonl").Output()
+				if err != nil || len(out) == 0 {
+					continue // 容器不存在（k8s 形态/未启动）本轮跳过
+				}
+				tmp := filepath.Join(os.TempDir(), "pime-train-metrics-"+id+".jsonl")
+				if werr := os.WriteFile(tmp, out, 0644); werr != nil {
+					continue
+				}
+				n, err := jobs.CollectOnce(id, tmp, trainMetricsIngest{mon: mon})
+				if err != nil {
+					log.Printf("[train-metrics] %s 采集失败: %v", id, err)
+				} else if n > 0 {
+					log.Printf("[train-metrics] %s 采集 %d 样本", id, n)
+				}
+			}
+		}
+	}()
 	consoleH, err := buildConsole(st.DB, reg, q, repo, adminKeyList, cat, loraReg, jobLauncher, authProvider, *authMode, releaseOrch, gwHotRef, roleBindings, groupsFn, usersStore, evalStore, evalRunner, evCfg, billingStore, depCtrl, gwStore)
 	if err != nil {
 		log.Fatalf("控制台初始化: %v", err)
@@ -1857,4 +1922,35 @@ func planSteps(p *manifest.Plan) []string {
 		return nil
 	}
 	return p.Steps
+}
+
+// trainMetricsIngest F-T-05 采集适配器：jobs.MetricsCollector → monitor.Store。
+type trainMetricsIngest struct {
+	mon *monitor.Store
+}
+
+func (t trainMetricsIngest) IngestTrainMetrics(jobID string, samples []jobs.MetricsSample) error {
+	if t.mon == nil || len(samples) == 0 {
+		return nil
+	}
+	last := samples[len(samples)-1]
+	now := time.Now()
+	pts := []monitor.Point{
+		{TS: now, Series: "train.loss/" + jobID, Value: last.Loss, Tags: map[string]string{"job": jobID}},
+	}
+	if last.TokensPerS > 0 {
+		pts = append(pts, monitor.Point{TS: now, Series: "train.throughput/" + jobID, Value: last.TokensPerS, Tags: map[string]string{"job": jobID}})
+	}
+	if last.GPUUtil > 0 {
+		pts = append(pts, monitor.Point{TS: now, Series: "train.gpu_util/" + jobID, Value: last.GPUUtil, Tags: map[string]string{"job": jobID}})
+	}
+	_, err := t.mon.Ingest(pts, nil)
+	return err
+}
+
+// evalSetSpec 发布评测集清单项（F-D1-04 通用 + F-D7-04 行业）。
+type evalSetSpec struct {
+	Path        string  `json:"path"`
+	Type        string  `json:"type"`          // general / medical / 院内业务标签
+	MinPassRate float64 `json:"min_pass_rate"` // 0 = 默认 80
 }
