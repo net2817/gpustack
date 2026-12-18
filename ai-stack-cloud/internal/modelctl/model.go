@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"ai-stack-cloud/internal/artifacts"
 	"ai-stack-cloud/internal/engines"
 	"ai-stack-cloud/internal/sources"
 )
@@ -57,6 +58,13 @@ type Repo struct {
 	Fetcher func(source, destDir string) (sizeMB int64, sha string, err error)
 	// NowFn
 	NowFn func() time.Time
+
+	// F-D1-01 制品强制验签（N1）：VerifyPubKey 非空 = 导入端验签开启。
+	// 清单约定：制品源目录下 signing.manifest.json（随制品一起分发/签名）。
+	// 验签三层：摘要一致（防篡改）→ 签名可信（防伪造）→ model@version 一致（防调包）；
+	// 失败 → status=failed + reason（审计留痕在 details.Error）。
+	VerifyPubKey   string
+	ManifestLoader func(source, destDir string) ([]byte, error) // 清单读取（测试注入；nil=默认 destDir/signing.manifest.json）
 
 	mu      sync.Mutex
 	details map[string]Metadata
@@ -110,6 +118,7 @@ func (r *Repo) Import(m Metadata) (*Metadata, error) {
 }
 
 // prefetch 预下载：完成前状态 importing；首次调度不需等下载的关键。
+// 验签开启时（F-D1-01）：下载完成后强制验签，失败 → failed + reason（不进 ready）。
 func (r *Repo) prefetch(id string, m Metadata) {
 	dest := filepath.Join(r.PoolDir, m.Name, m.Version)
 	size, sha, err := func() (int64, string, string) {
@@ -128,8 +137,37 @@ func (r *Repo) prefetch(id string, m Metadata) {
 		r.setDetail(id, 0, "", err)
 		return
 	}
+	if r.VerifyPubKey != "" {
+		if verr := r.verifyArtifact(m, dest, sha); verr != "" {
+			_, _ = r.DB.Exec(`UPDATE models SET status='failed', updated_at=? WHERE id=?`, now, id)
+			r.setDetail(id, 0, sha, verr)
+			return
+		}
+	}
 	_, _ = r.DB.Exec(`UPDATE models SET status='ready', updated_at=? WHERE id=?`, now, id)
 	r.muSet(id, size, sha)
+}
+
+// verifyArtifact F-D1-01 导入端强制验签；返回空串=通过，非空=拒绝原因（审计留痕）。
+func (r *Repo) verifyArtifact(m Metadata, destDir, actualSHA string) string {
+	load := r.ManifestLoader
+	if load == nil {
+		load = func(source, destDir string) ([]byte, error) {
+			return os.ReadFile(filepath.Join(destDir, "signing.manifest.json"))
+		}
+	}
+	raw, err := load(m.Source, destDir)
+	if err != nil {
+		return "制品签名清单缺失（signing.manifest.json）——验签模式下拒绝导入: " + err.Error()
+	}
+	manifest, err := artifacts.ParseManifest(raw)
+	if err != nil {
+		return "签名清单解析失败: " + err.Error()
+	}
+	if err := artifacts.Verify(manifest, actualSHA, m.Name, m.Version, r.VerifyPubKey); err != nil {
+		return "制品验签失败——导入被拒（审计留痕）: " + err.Error()
+	}
+	return ""
 }
 
 // muSet 写入内存详情缓存。

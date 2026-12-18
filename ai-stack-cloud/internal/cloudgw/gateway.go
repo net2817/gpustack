@@ -52,6 +52,10 @@ type KeyConfig struct {
 	TPMLimit          int64  `json:"tpm_limit"`           // 每分钟 token 上限（0 = 不限）
 	Concurrency       int    `json:"concurrency"`         // 每 Key 并发请求上限（0 = 不限）
 	MonthlyTokenQuota int64  `json:"monthly_token_quota"` // 月度 token 限额（0 = 不限；prompt+completion 累计）
+	// ModelAllowlist 项目级资源白名单（F-B-06，N1）：非空 = 本 Key 只能调用列出的路由/模型；
+	// 越权请求 403 + 错误体带 reason（控制台审计记录于 console 层的 audit_log）。
+	// 空列表 = 不限（向后兼容：存量 Key 行为零变化）。
+	ModelAllowlist []string `json:"model_allowlist,omitempty"`
 }
 
 // Config 网关配置。
@@ -329,6 +333,16 @@ func (g *Gateway) authKey(r *http.Request) (*KeyConfig, string) {
 	return k, ""
 }
 
+// modelAllowed 白名单判定：精确匹配 adapter 名或基路由名（LoRA 请求两个名字任一命中即放行）。
+func modelAllowed(list []string, model string) bool {
+	for _, m := range list {
+		if m == model {
+			return true
+		}
+	}
+	return false
+}
+
 // ServeHTTP 入口。
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/embeddings" {
@@ -392,6 +406,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	baseRoute, isAdapter := g.adapterBase(req.Model)
 	if isAdapter {
 		routeName = baseRoute
+	}
+	// F-B-06 项目级资源白名单（N1）：allowlist 非空时，请求的 model（含 adapter 名）
+	// 必须在列表内，否则 403 + 结构化错误体（审计由 console 层 audit_log 记录）。
+	if len(kc.ModelAllowlist) > 0 && !modelAllowed(kc.ModelAllowlist, req.Model) {
+		writeErr(w, 403, fmt.Sprintf("模型 %q 不在项目 %q 的 allowlist 内（F-B-06 拒绝并审计）", req.Model, kc.Project))
+		return
 	}
 	target, err := g.pickTarget(routeName)
 	if err != nil {

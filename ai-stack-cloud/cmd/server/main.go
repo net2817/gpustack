@@ -40,6 +40,7 @@ import (
 	"ai-stack-cloud/internal/modelctl"
 	"ai-stack-cloud/internal/monitor"
 	"ai-stack-cloud/internal/node"
+	"ai-stack-cloud/internal/otelmap"
 	"ai-stack-cloud/internal/notify"
 	"ai-stack-cloud/internal/queue"
 	"ai-stack-cloud/internal/rbac"
@@ -575,6 +576,37 @@ func main() {
 			items = []trace.Span{}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+	})
+
+	// F-OB-01（N1）：gen_ai.* 语义 OTLP/JSON 导出——第三方（Grafana/Collector）按
+	// semconv-genai 消费；与 /api/v1/trace 同参（route/model/hours/limit），format=otlp。
+	mux.HandleFunc("/api/v1/trace/otlp", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if traceStore == nil {
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte(`{"enabled":false,"reason":"trace 未启动"}`))
+			return
+		}
+		hours := 1.0
+		if hv := r.URL.Query().Get("hours"); hv != "" {
+			fmt.Sscanf(hv, "%f", &hours)
+		}
+		limit := 100
+		if lv := r.URL.Query().Get("limit"); lv != "" {
+			fmt.Sscanf(lv, "%d", &limit)
+		}
+		items, err := traceStore.List(r.URL.Query().Get("route"), r.URL.Query().Get("model"),
+			time.Now().Add(-time.Duration(hours*float64(time.Hour))), limit)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		body, _, err := otelmap.Export(items)
+		if err != nil {
+			http.Error(w, "OTLP 导出失败: "+err.Error(), 500)
+			return
+		}
+		_, _ = w.Write(body)
 	})
 	mux.Handle("/", consoleH)
 

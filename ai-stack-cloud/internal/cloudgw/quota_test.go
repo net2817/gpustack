@@ -200,3 +200,99 @@ func TestInflightReleasedOnEarlyExit(t *testing.T) {
 	}
 	_ = fmt.Sprint()
 }
+
+// ---- F-B-06 项目级资源 allowlist（N1，P0）：越权 403 + LoRA 双名命中 + 空表不限 ----
+
+// 白名单内模型放行、白名单外 403 + reason。
+func TestAllowlist_InListPasses_OutList403(t *testing.T) {
+	up := upstream("med-v1", 10, 5)
+	defer up.Close()
+	g, err := New(cfgFor(
+		[]KeyConfig{{Key: "k1", Name: "HIS", Project: "hospital-a", ModelAllowlist: []string{"med-lora", "qwen-route"}}},
+		map[string][]Target{
+			"med-lora":    {{Model: "med-v1", Weight: 100, URL: up.URL}},
+			"other-route": {{Model: "other-v1", Weight: 100, URL: up.URL}},
+		},
+	), &captureMeter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 白名单内 → 200
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"med-lora","messages":[{"role":"user","content":"hi"}]}`))
+	r.Header.Set("X-API-Key", "k1")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("白名单内应 200: %d %s", w.Code, w.Body.String())
+	}
+
+	// 白名单外 → 403 + reason 含 allowlist
+	r2 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"other-route","messages":[{"role":"user","content":"hi"}]}`))
+	r2.Header.Set("X-API-Key", "k1")
+	w2 := httptest.NewRecorder()
+	g.ServeHTTP(w2, r2)
+	if w2.Code != 403 {
+		t.Fatalf("白名单外应 403: %d", w2.Code)
+	}
+	if !strings.Contains(w2.Body.String(), "allowlist") {
+		t.Fatalf("403 体应含 allowlist reason: %s", w2.Body.String())
+	}
+}
+
+// LoRA 语义：adapter 名命中即放行（其基路由也在名单内时基路由请求同样放行）。
+func TestAllowlist_AdapterAndBaseRoute(t *testing.T) {
+	// LoRA 上游收到的是 adapter 名（vLLM --lora-modules 注册名语义），桩接受任意 model
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id": "cmpl-1", "object": "chat.completion", "model": "any",
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+		})
+	}))
+	defer up.Close()
+	g, err := New(&Config{
+		Keys:   []KeyConfig{{Key: "k1", Name: "HIS", Project: "p", ModelAllowlist: []string{"med-lora-adapter"}}},
+		Routes: map[string][]Target{"med-base": {{Model: "med-v1", Weight: 100, URL: up.URL}}},
+		Adapters: map[string]string{"med-lora-adapter": "med-base"},
+	}, &captureMeter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// adapter 名在名单 → 放行（走回注基路由）
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"med-lora-adapter","messages":[{"role":"user","content":"hi"}]}`))
+	r.Header.Set("X-API-Key", "k1")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("adapter 名命中应 200: %d %s", w.Code, w.Body.String())
+	}
+	// 基路由不在名单 → 403（allowlist 是精确资源契约）
+	r2 := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"med-base","messages":[{"role":"user","content":"hi"}]}`))
+	r2.Header.Set("X-API-Key", "k1")
+	w2 := httptest.NewRecorder()
+	g.ServeHTTP(w2, r2)
+	if w2.Code != 403 {
+		t.Fatalf("基路由不在名单应 403: %d", w2.Code)
+	}
+}
+
+// 空 allowlist = 不限（存量 Key 零行为变化）。
+func TestAllowlist_EmptyUnrestricted(t *testing.T) {
+	up := upstream("m-v1", 10, 5)
+	defer up.Close()
+	g, err := New(cfgFor(
+		[]KeyConfig{{Key: "k1", Name: "HIS", Project: "p"}},
+		map[string][]Target{"r1": {{Model: "m-v1", Weight: 100, URL: up.URL}}},
+	), &captureMeter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"r1","messages":[{"role":"user","content":"hi"}]}`))
+	r.Header.Set("X-API-Key", "k1")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("空 allowlist 应不限: %d", w.Code)
+	}
+}

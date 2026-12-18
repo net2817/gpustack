@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"ai-stack-cloud/internal/artifacts"
 	"ai-stack-cloud/internal/store"
 )
 
@@ -195,5 +196,104 @@ func TestDeleteRemovesPool(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(pool, "del", "v1")); !os.IsNotExist(err) {
 		t.Error("预下载文件应清理")
+	}
+}
+
+// ---- F-D1-01 制品强制验签（N1）：导入链路三层拒绝 + 正常通过 ----
+
+// 验签开启：正常签名制品导入 → ready（验签通过率 100% 验收）。
+func TestVerifyArtifact_ValidImportReady(t *testing.T) {
+	r, _ := newRepo(t)
+	dir := t.TempDir()
+	priv, pub, err := artifacts.GenerateKeyPair(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weights := makeFakeWeights(t, 1)
+	sha, err := artifacts.FileSHA256(weights)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := artifacts.Sign(sha, "signed-model", "v1", "release-bot", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := manifest.Marshal()
+	r.VerifyPubKey = pub
+	r.ManifestLoader = func(source, destDir string) ([]byte, error) { return raw, nil }
+	// Fetcher 换成不复制（内容已在源路径；sha 由 Fetcher 返回即可）
+	r.Fetcher = func(source, destDir string) (int64, string, error) { return 1, sha, nil }
+
+	if _, err := r.Import(Metadata{Name: "signed-model", Version: "v1", Source: "file://" + weights}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := r.WaitReady("signed-model", "v1", 5*time.Second)
+	if err != nil {
+		t.Fatalf("合法签名制品应 ready: %v", err)
+	}
+	if m.Status != StatusReady {
+		t.Fatalf("状态应 ready: %s", m.Status)
+	}
+}
+
+// 验签开启：篡改制品（Fetcher 返回的 sha ≠ 清单 sha）→ failed + 篡改 reason。
+func TestVerifyArtifact_TamperedImportRejected(t *testing.T) {
+	r, _ := newRepo(t)
+	dir := t.TempDir()
+	priv, pub, err := artifacts.GenerateKeyPair(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodSha := strings.Repeat("ab", 32)
+	manifest, err := artifacts.Sign(goodSha, "guard-model", "v1", "release-bot", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := manifest.Marshal()
+	r.VerifyPubKey = pub
+	r.ManifestLoader = func(source, destDir string) ([]byte, error) { return raw, nil }
+	// 模拟"制品被篡改"：实际摘要与签名清单不一致
+	r.Fetcher = func(source, destDir string) (int64, string, error) {
+		return 1, strings.Repeat("cd", 32), nil
+	}
+
+	if _, err := r.Import(Metadata{Name: "guard-model", Version: "v1", Source: "s3://bucket/key"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.WaitReady("guard-model", "v1", 5*time.Second); err == nil {
+		t.Fatal("篡改制品应 failed")
+	}
+	m, _ := r.Get("guard-model", "v1")
+	if m.Status != StatusFailed {
+		t.Fatalf("状态应 failed: %s", m.Status)
+	}
+	m2, _ := r.Get("guard-model", "v1")
+	if !strings.Contains(m2.Error, "篡改") && !strings.Contains(m2.Error, "不符") {
+		t.Fatalf("拒绝原因应可审计: %s", m2.Error)
+	}
+}
+
+// 验签开启：清单缺失 → failed（不静默放行）。
+func TestVerifyArtifact_MissingManifestRejected(t *testing.T) {
+	r, _ := newRepo(t)
+	_, pub, err := artifacts.GenerateKeyPair(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.VerifyPubKey = pub
+	weights := makeFakeWeights(t, 1)
+	if _, err := r.Import(Metadata{Name: "no-manifest", Version: "v1", Source: "file://" + weights}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.WaitReady("no-manifest", "v1", 5*time.Second); err == nil {
+		t.Fatal("缺清单应 failed")
+	}
+	m, _ := r.Get("no-manifest", "v1")
+	if m.Status != StatusFailed {
+		t.Fatalf("状态应 failed: %s", m.Status)
+	}
+	m2, _ := r.Get("no-manifest", "v1")
+	if !strings.Contains(m2.Error, "清单缺失") {
+		t.Fatalf("拒绝原因应指明清单缺失: %s", m2.Error)
 	}
 }
