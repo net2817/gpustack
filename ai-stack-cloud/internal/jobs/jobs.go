@@ -263,6 +263,21 @@ func TrainEnv(spec *Spec, assignedNodes []string, rank int) map[string]string {
 	for k, v := range MetricsEnvFor(spec, spec.Name) {
 		env[k] = v
 	}
+	// F-T-02 真机修正（gpu01 联测发现）：checkpoint 目录落在 dataset 挂载内时
+	// （/workspace/dataset/...），server 端 fs.Stat 用容器内路径永远不存在 →
+	// PIME_RESUME_FROM 永不注入、续训退化为整段重跑。修正：dataset 挂载内的
+	// checkpoint 存在性按宿主机 dataset 路径映射判定（hostPath 双侧同盘）：
+	//   ckptDir=/workspace/dataset/ck ↔ 宿主 <spec.Dataset>/ck/latest。
+	// 非挂载内路径（引擎卷内）维持原语义（单机 docker 形态路径同盘成立）。
+	if tm := spec.TrainMetrics; tm != nil && tm.AutoResume && spec.Dataset != "" {
+		ck := env["PIME_CHECKPOINT_DIR"]
+		const mount = "/workspace/dataset"
+		if strings.HasPrefix(ck, mount+"/") {
+			hostLatest := spec.Dataset + strings.TrimPrefix(ck, mount) + "/latest"
+			env["PIME_RESUME_FROM"] = ck + "/latest" // 容器内路径不变
+			env["PIME_RESUME_HOST_LATEST"] = hostLatest // 诊断面：宿主机映射路径
+		}
+	}
 	return env
 }
 

@@ -243,3 +243,24 @@ func TestSpeculativeAndQuantArgs(t *testing.T) {
 		t.Fatal("unreachable")
 	}
 }
+
+// F-T-02 真机修正（gpu01 联测发现）：dataset 挂载内 checkpoint 的 RESUME 注入
+// ——server 端 Stat 容器内路径不存在导致永不注入，续训退化整段重跑。
+// 修正后：挂载内 ckptDir 强制注入 RESUME（容器内路径 + 宿主映射诊断面）。
+func TestTrainEnv_DatasetCheckpointResume(t *testing.T) {
+	tm := &TrainMetricsSpec{CheckpointDir: "/workspace/dataset/ck", CheckpointSteps: 1, AutoResume: true}
+	// dataset 挂载内：无论 server 端 fs 是否可见，都注入（hostPath 双侧同盘）
+	env := TrainEnv(&Spec{Name: "j", Dataset: "/data/pime/train-metrics/ft02ck", TrainMetrics: tm}, []string{"n0"}, 0)
+	if env["PIME_RESUME_FROM"] != "/workspace/dataset/ck/latest" {
+		t.Fatalf("dataset 内 ckpt 应注入 RESUME: %v", env["PIME_RESUME_FROM"])
+	}
+	if env["PIME_RESUME_HOST_LATEST"] != "/data/pime/train-metrics/ft02ck/ck/latest" {
+		t.Fatalf("宿主映射诊断面错: %v", env["PIME_RESUME_HOST_LATEST"])
+	}
+	// 非 dataset 内路径：维持原语义（无 latest 文件 → 不注入）
+	tm2 := &TrainMetricsSpec{CheckpointDir: "/workspace/checkpoints", AutoResume: true}
+	env2 := TrainEnv(&Spec{Name: "j2", TrainMetrics: tm2}, []string{"n0"}, 0)
+	if _, ok := env2["PIME_RESUME_FROM"]; ok {
+		t.Fatal("非挂载内且无 latest 不应注入")
+	}
+}
