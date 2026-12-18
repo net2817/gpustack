@@ -40,6 +40,7 @@ import (
 	"ai-stack-cloud/internal/lora"
 	"ai-stack-cloud/internal/modelctl"
 	"ai-stack-cloud/internal/monitor"
+	"ai-stack-cloud/internal/drift"
 	"ai-stack-cloud/internal/focus"
 	"ai-stack-cloud/internal/manifest"
 	"ai-stack-cloud/internal/node"
@@ -780,6 +781,7 @@ func main() {
 	}
 	focusExporter := focus.New(st.DB)
 	abuseChecker := abuse.New(st.DB)
+	driftChecker := drift.New(st.DB)
 	if off := envInt("PIME_ABUSE_OFFHOURS_START", -1); off >= 0 {
 		abuseChecker.OffHoursStart = off
 		abuseChecker.OffHoursEnd = envInt("PIME_ABUSE_OFFHOURS_END", 6)
@@ -799,6 +801,21 @@ func main() {
 					na := notify.Alert{
 						TS: time.Now().UTC().Format(time.RFC3339), Rule: "abuse-" + f.Kind,
 						Series: f.Subject, Value: f.Value, Severity: "warning", Message: f.Detail,
+					}
+					go func(na notify.Alert) { _ = notifier.Notify(context.Background(), na) }(na)
+				}
+			}
+			// F-OB-04 质量漂移（错误率/延迟/输出坍缩）
+			dfindings, err := driftChecker.Check()
+			if err != nil {
+				log.Printf("[drift] 检测失败: %v", err)
+			}
+			for _, f := range dfindings {
+				log.Printf("[drift] %s: %s", f.Kind, f.Detail)
+				if notifier != nil {
+					na := notify.Alert{
+						TS: time.Now().UTC().Format(time.RFC3339), Rule: "drift-" + f.Kind,
+						Series: f.Model, Value: f.Value, Severity: "warning", Message: f.Detail,
 					}
 					go func(na notify.Alert) { _ = notifier.Notify(context.Background(), na) }(na)
 				}
