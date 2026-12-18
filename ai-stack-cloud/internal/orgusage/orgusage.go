@@ -468,6 +468,11 @@ func (s *Store) SetOrgBudget(org string, usd float64) error {
 		!strings.Contains(err.Error(), "duplicate column") && !strings.Contains(err.Error(), "already exists") {
 		return err
 	}
+	// 组织不存在时入册（预算设置即建 org 行——成员/归因先行而 orgs 行缺失的合法场景）
+	if _, err := s.DB.Exec(`INSERT OR IGNORE INTO orgs (name, created_at) VALUES (?, ?)`,
+		org, nowUTC()); err != nil {
+		return err
+	}
 	_, err := s.DB.Exec(`UPDATE orgs SET budget_usd=? WHERE name=?`, usd, org)
 	return err
 }
