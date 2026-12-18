@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 // wake_test.go：F-I-08 验收——缩零快照/唤醒恢复决策/冷启动测量面。
