@@ -1,6 +1,6 @@
 #!/bin/bash
 # 212 验证：Deployment 自动扩缩策略端点（C06 接线）
-K="X-API-Key: ${ADMIN_KEY:-}"
+K="X-API-Key: pime-212-admin"
 B=https://172.25.1.212:8090
 CA=/data/pime/pki/ca.crt
 echo "== 页面含 autoscale 表单"
@@ -24,5 +24,5 @@ echo "== 删除临时部署"
 curl -sk --cacert $CA -H "$K" -X DELETE $B/api/deployments/qwen-as-demo; echo
 curl -sk --cacert $CA -H "$K" $B/api/deployments; echo
 echo "== 网关仍可用"
-curl -sk --cacert $CA $B:8091/v1/chat/completions -H "Authorization: Bearer ${BIZ_KEY:-}" -H "Content-Type: application/json" \
+curl -sk --cacert $CA $B:8091/v1/chat/completions -H "Authorization: Bearer sk-212-biz-01" -H "Content-Type: application/json" \
   -d '{"model":"qwen2.5-0.5b-instruct","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":8}' | head -c 140; echo

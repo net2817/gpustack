@@ -4,7 +4,7 @@ echo "== date: $(date)"
 echo "== pods"
 kubectl get pods -n pime -o wide 2>&1 | head -8
 echo "== deployment state"
-curl -s -H "X-API-Key: ${GPU01_ADMIN_KEY:-}" http://127.0.0.1:18090/api/deployments | python3 -c "import sys,json; d=json.load(sys.stdin)[0]; print(d['status'], d.get('message'), [(r['status'],r['restarts'],r['port']) for r in d['replicas']])"
+curl -s -H "X-API-Key: pime-gpu01-admin" http://127.0.0.1:18090/api/deployments | python3 -c "import sys,json; d=json.load(sys.stdin)[0]; print(d['status'], d.get('message'), [(r['status'],r['restarts'],r['port']) for r in d['replicas']])"
 echo "== latest pod log dir"
 for d in $(ls -dt /var/log/pods/pime_pime-dep-qwen05b-dep-0_*/ 2>/dev/null | head -1); do
   echo "dir: $d"

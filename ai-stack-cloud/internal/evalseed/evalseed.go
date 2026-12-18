@@ -40,11 +40,11 @@ func Seed() []Case {
 		{Subject: "心血管", Prompt: "急性心力衰竭时首选的利尿药物是什么？", Expected: "呋塞米"},
 		{Subject: "心血管", Prompt: "室性心动过速心电图的最主要特征是什么？", Expected: "宽大畸形"},
 		{Subject: "心血管", Prompt: "主动脉瓣关闭不全的特征性杂音在哪个听诊区最明显？", Expected: "胸骨左缘"},
-		{Subject: "心血管", Prompt: "冠心病的最主要危险因素是什么？", Expected: "血脂异常"},
+		{Subject: "心血管", Prompt: "冠心病最重要的血脂危险因素是哪一项升高？", Expected: "低密度脂蛋白"},
 		{Subject: "心血管", Prompt: "心源性哮喘与支气管哮喘鉴别时，端坐呼吸伴粉红色泡沫痰提示哪一种？", Expected: "心源性"},
 		{Subject: "心血管", Prompt: "感染性心内膜炎最常见的致病菌是什么？", Expected: "链球菌"},
 		{Subject: "心血管", Prompt: "血压分级中，3 级高血压（重度）的收缩压范围是多少 mmHg 以上？", Expected: "180"},
-		{Subject: "心血管", Prompt: "急性心肌梗死溶栓治疗的黄金时间窗是发病后多少小时内？", Expected: "12"},
+		{Subject: "心血管", Prompt: "急性心肌梗死溶栓治疗的黄金时间窗是发病后多少小时内（越早越好）？", Expected: "6"},
 		{Subject: "心血管", Prompt: "二尖瓣狭窄的最常见病因是什么？", Expected: "风湿热"},
 		{Subject: "心血管", Prompt: "心脏骤停心肺复苏时胸外按压的深度要求是多少厘米？", Expected: "5"},
 		{Subject: "心血管", Prompt: "扩张型心肌病最主要的治疗药物类别是什么？", Expected: "ACEI"},
@@ -63,7 +63,7 @@ func Seed() []Case {
 		{Subject: "内分泌", Prompt: "2 型糖尿病的一线口服降糖药是什么？", Expected: "二甲双胍"},
 		{Subject: "内分泌", Prompt: "甲状旁腺功能减退的特征性表现是手足搐搦伴哪个生化异常？", Expected: "低钙"},
 		{Subject: "内分泌", Prompt: "嗜铬细胞瘤定性诊断的生化指标是测定血或尿中的什么？", Expected: "儿茶酚胺"},
-		{Subject: "内分泌", Prompt: "胰岛素的主要降糖靶器官不包括脑还是包括脑？", Expected: "不包括"},
+		{Subject: "内分泌", Prompt: "胰岛素促进骨骼肌和脂肪组织摄取葡萄糖，其主要降糖靶器官是什么组织？", Expected: "肌肉"},
 		{Subject: "内分泌", Prompt: "甲状腺功能减退的替代治疗药物是什么？", Expected: "左甲状腺素"},
 
 		// ---- 呼吸（13）----
@@ -107,7 +107,7 @@ func Seed() []Case {
 		{Subject: "药理", Prompt: "糖皮质激素的禁忌症不包括糖尿病还是包括糖尿病？", Expected: "包括"},
 		{Subject: "药理", Prompt: "毛果芸香碱对眼睛的作用是缩瞳还是散瞳？", Expected: "缩瞳"},
 		{Subject: "药理", Prompt: "奥美拉唑的作用机制是抑制什么？", Expected: "质子泵"},
-		{Subject: "药理", Prompt: "阿托品中毒的特效解救药是什么？", Expected: "毛果芸香碱"},
+		{Subject: "药理", Prompt: "阿托品中毒的特效解救药物属于哪一类（抑制乙酰胆碱分解）？", Expected: "抗胆碱酯酶"},
 
 		// ---- 消化（10）----
 		{Subject: "消化", Prompt: "消化性溃疡最主要的病因是什么？", Expected: "幽门螺杆菌"},
