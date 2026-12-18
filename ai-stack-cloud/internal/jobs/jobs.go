@@ -460,7 +460,18 @@ func (m *Manager) Complete(jobID string, success bool) error {
 	st, ok := m.live[jobID]
 	m.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("任务 %s 未运行", jobID)
+		// F-T-02 真机修正（gpu01 联测）：k8s Job 完成时 Pod 已 Succeeded、
+		// live 记录可能已被重启清掉——仍需把 DB 状态收尾（否则 running 永挂）。
+		var kind, project string
+		err := m.DB.QueryRow(`SELECT kind, project FROM jobs WHERE id=?`, jobID).Scan(&kind, &project)
+		if err != nil {
+			return fmt.Errorf("任务 %s 未运行", jobID)
+		}
+		status := "done"
+		if !success {
+			status = "failed"
+		}
+		return m.Q.PersistJob(queue.Entry{ID: jobID, Project: project, Class: kind}, status, "")
 	}
 	_ = m.Launch.Stop(st.handles)
 	status := "done"
@@ -485,6 +496,45 @@ func (m *Manager) Complete(jobID string, success bool) error {
 	_ = m.persist(jobID, st.spec, status, "")
 	m.release(specCopy) // 放行队首任务
 	return nil
+}
+
+// JobDoneProbe 终态探测函数：返回 jobID → 是否成功完成（false=失败/仍在跑）。
+// k8s 形态由装配层注入 kubectl get job -o jsonpath={.status.succeeded}>=completions；
+// docker 形态可注入 docker inspect。nil = 无探测（ticker 不做终态回写）。
+type JobDoneProbe func(jobID string) (succeeded bool, known bool)
+
+// ReconcileDone F-T-02 真机收口：周期对 running 状态 train 任务跑终态探测，
+// succeeded → Complete(true)（done + 放行队列 + 队列额度回收）。返回收尾的 jobID。
+// known=false（探测不到，如 Pod 已被清）跳过——不误判失败。
+func (m *Manager) ReconcileDone(probe JobDoneProbe) []string {
+	if probe == nil {
+		return nil
+	}
+	rows, err := m.DB.Query(`SELECT id FROM jobs WHERE status='running' AND kind='train'`)
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	var closed []string
+	for _, id := range ids {
+		ok, known := probe(id)
+		if !known {
+			continue
+		}
+		if ok {
+			if err := m.Complete(id, true); err == nil {
+				closed = append(closed, id)
+			}
+		}
+	}
+	return closed
 }
 
 // Logs 日志可查。

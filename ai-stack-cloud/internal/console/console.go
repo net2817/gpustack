@@ -63,8 +63,14 @@ type Deps struct {
 	SetOrgBudget    func(org string, usd float64) error
 	OrgInvoice      func(org, month string) (any, error)
 	OrgBudgetStatus func(org string) (any, error)
-	UpdateOrg       func(name string, maxGpus, maxJobs int) error
-	DeleteOrg       func(name string) error
+	// HPO sweep（F-H-01：Create 展开网格 / run 提交 trial jobs / report 评测驱动排序）
+	CreateSweep      func(raw []byte) (any, error)
+	ListSweeps       func() (any, error)
+	RunSweep         func(id int64) (any, error)
+	SweepReport      func(id int64) (any, error)
+	UpdateSweepTrial func(id int64, index int, raw []byte) (any, error)
+	UpdateOrg        func(name string, maxGpus, maxJobs int) error
+	DeleteOrg        func(name string) error
 
 	ListNodes      func(labels map[string]string) (any, error)
 	SetLabels      func(id string, labels map[string]string) error
@@ -536,6 +542,23 @@ func (c *Console) handleGet(w http.ResponseWriter, r *http.Request, key string) 
 		org := strings.TrimSuffix(strings.TrimPrefix(path, "orgs/"), "/groups")
 		v, err := c.deps.ListGroups(org)
 		c.ok(w, key, "orgs.groups.list", v, err)
+	case path == "hpo/sweeps":
+		if c.deps.ListSweeps == nil {
+			errMsg(w, 501, "HPO 未启用（server 未注入 hpo）")
+			return
+		}
+		v, err := c.deps.ListSweeps()
+		c.ok(w, key, "hpo.sweeps.list", v, err)
+	case strings.HasPrefix(path, "hpo/sweeps/") && strings.HasSuffix(path, "/report"):
+		if c.deps.SweepReport == nil {
+			errMsg(w, 501, "HPO 未启用（server 未注入 hpo）")
+			return
+		}
+		idStr := strings.TrimSuffix(strings.TrimPrefix(path, "hpo/sweeps/"), "/report")
+		var id int64
+		fmt.Sscanf(idStr, "%d", &id)
+		v, err := c.deps.SweepReport(id)
+		c.ok(w, key, "hpo.sweeps.report", v, err)
 	case strings.HasPrefix(path, "orgs/") && strings.HasSuffix(path, "/invoice"):
 		// GET 组织月度费用汇总（内部对账视图，非发票；?month=YYYY-MM，空=当月）
 		if c.deps.OrgInvoice == nil {
@@ -778,6 +801,36 @@ func (c *Console) handleMutate(w http.ResponseWriter, r *http.Request, key strin
 		c.mutJSON(w, r, key, "users.create", userAuditDetail(body), v, err)
 	case strings.HasPrefix(path, "users/"):
 		c.handleUserAction(w, r, key, strings.TrimPrefix(path, "users/"))
+	case path == "hpo/sweeps":
+		if c.deps.CreateSweep == nil {
+			errMsg(w, 501, "HPO 未启用（server 未注入 hpo）")
+			return
+		}
+		body := readAll(r)
+		v, err := c.deps.CreateSweep(body)
+		c.mutJSON(w, r, key, "hpo.sweeps.create", string(body), v, err)
+	case strings.HasPrefix(path, "hpo/sweeps/") && strings.HasSuffix(path, "/run"):
+		if c.deps.RunSweep == nil {
+			errMsg(w, 501, "HPO 未启用（server 未注入 hpo）")
+			return
+		}
+		idStr := strings.TrimSuffix(strings.TrimPrefix(path, "hpo/sweeps/"), "/run")
+		var id int64
+		fmt.Sscanf(idStr, "%d", &id)
+		v, err := c.deps.RunSweep(id)
+		c.mutJSON(w, r, key, "hpo.sweeps.run", "sweep="+idStr, v, err)
+	case strings.HasPrefix(path, "hpo/sweeps/") && strings.HasSuffix(path, "/trial"):
+		// POST 更新试验结果 {index, status, metrics...}
+		if c.deps.UpdateSweepTrial == nil {
+			errMsg(w, 501, "HPO 未启用（server 未注入 hpo）")
+			return
+		}
+		idStr := strings.TrimSuffix(strings.TrimPrefix(path, "hpo/sweeps/"), "/trial")
+		var id int64
+		fmt.Sscanf(idStr, "%d", &id)
+		body := readAll(r)
+		v, err := c.deps.UpdateSweepTrial(id, -1, body)
+		c.mutJSON(w, r, key, "hpo.sweeps.trial.update", "sweep="+idStr, v, err)
 	case path == "usage/rebuild":
 		// 从 request_traces 全量重建日聚合（管理面维护操作，审计留痕）
 		if c.deps.UsageRebuild == nil {

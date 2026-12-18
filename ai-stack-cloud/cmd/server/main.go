@@ -41,6 +41,7 @@ import (
 	"ai-stack-cloud/internal/engines"
 	"ai-stack-cloud/internal/evals"
 	"ai-stack-cloud/internal/focus"
+	"ai-stack-cloud/internal/hpo"
 	"ai-stack-cloud/internal/insight"
 	"ai-stack-cloud/internal/jobs"
 	"ai-stack-cloud/internal/launcher"
@@ -498,6 +499,9 @@ func main() {
 	// F-T-05 k8s 采集函数：kubectl 找到 job 的 Pod（label job-name=pime-job-<id>）后 exec cat。
 	// nil = 非 k8s 形态（ticker 走 docker exec）。
 	var k8sExecCat func(jobID string) ([]byte, error)
+	// F-T-02 真机收口：k8s Job 终态探测（succeeded==completions → done）。
+	// known=false = 探测不到（Job 被清）——跳过不误判。
+	var k8sJobDone func(jobID string) (succeeded, known bool)
 	if strings.EqualFold(*launcherKind, "k8s") {
 		k8sExecCat = func(jobID string) ([]byte, error) {
 			pod, perr := exec.Command("kubectl", "get", "pods", "-n", *k8sNamespace,
@@ -508,6 +512,18 @@ func main() {
 			return exec.Command("kubectl", "exec", "-n", *k8sNamespace, string(pod),
 				"--", "cat", "/workspace/train_metrics.jsonl").Output()
 		}
+		k8sJobDone = func(jobID string) (bool, bool) {
+			out, err := exec.Command("kubectl", "get", "job", "pime-job-"+jobID, "-n", *k8sNamespace,
+				"-o", "jsonpath={.status.succeeded} {.spec.completions}").Output()
+			if err != nil || len(out) == 0 {
+				return false, false // Job 不存在（已清）——不误判
+			}
+			var succ, comp int
+			if _, serr := fmt.Sscanf(string(out), "%d %d", &succ, &comp); serr != nil {
+				return false, false
+			}
+			return comp > 0 && succ >= comp, true
+		}
 	}
 	// D1：launcher 支持 OTEL 时注入引擎上报端点（接口断言，不破坏 Launcher 契约）
 	if epSetter, ok := jobLauncher.(interface{ SetOTELEndpoint(string) }); ok && otelEndpoint != "" {
@@ -517,6 +533,11 @@ func main() {
 	orgUsageStore, err := orgusage.NewStore(st.DB)
 	if err != nil {
 		log.Fatalf("orgusage 存储初始化: %v", err)
+	}
+	// ---------- HPO sweep 存储（F-H-01；trial jobs 走 jobs 面提交） ----------
+	hpoStore, err := hpo.NewStore(st.DB)
+	if err != nil {
+		log.Fatalf("HPO 存储初始化: %v", err)
 	}
 
 	// ---------- Deployment 对象（模型 × 副本 × 后端参数；与模型解耦）----------
@@ -630,6 +651,24 @@ func main() {
 	// docker 形态：docker exec cat 容器内 JSONL（launcher 注入
 	// PIME_TRAIN_METRICS_PATH=/workspace/train_metrics.jsonl）；
 	// k8s 形态：kubectl exec 进 job Pod 采集（GPU 窗口联测收口，12-19）。
+	jobMgr := jobs.NewManager(st.DB, q, jobLauncher)
+	jobMgr.AssignNodes = func(n int, spec *jobs.Spec) []string {
+		online, err := reg.List(nil)
+		if err != nil {
+			return nil
+		}
+		var hosts []string
+		for _, nd := range online {
+			if nd.Status == "online" && nd.Hostname != "" {
+				hosts = append(hosts, nd.Hostname)
+			}
+		}
+		if len(hosts) > n {
+			hosts = hosts[:n]
+		}
+		return hosts
+	}
+	jobMgrDone := func(id string) error { return jobMgr.Complete(id, true) }
 	go func() {
 		tk := time.NewTicker(60 * time.Second)
 		defer tk.Stop()
@@ -656,23 +695,30 @@ func main() {
 					// docker 形态：docker exec cat 容器内 JSONL
 					out, err = exec.Command("docker", "exec", "pime-job-"+id, "cat", "/workspace/train_metrics.jsonl").Output()
 				}
-				if err != nil || len(out) == 0 {
-					continue // 容器/Pod 不存在或本轮无新数据
+				if err == nil && len(out) > 0 {
+					tmp := filepath.Join(os.TempDir(), "pime-train-metrics-"+id+".jsonl")
+					if werr := os.WriteFile(tmp, out, 0644); werr == nil {
+						n, err := jobs.CollectOnce(id, tmp, trainMetricsIngest{mon: mon})
+						if err != nil {
+							log.Printf("[train-metrics] %s 采集失败: %v", id, err)
+						} else if n > 0 {
+							log.Printf("[train-metrics] %s 采集 %d 样本", id, n)
+						}
+					}
 				}
-				tmp := filepath.Join(os.TempDir(), "pime-train-metrics-"+id+".jsonl")
-				if werr := os.WriteFile(tmp, out, 0644); werr != nil {
-					continue
-				}
-				n, err := jobs.CollectOnce(id, tmp, trainMetricsIngest{mon: mon})
-				if err != nil {
-					log.Printf("[train-metrics] %s 采集失败: %v", id, err)
-				} else if n > 0 {
-					log.Printf("[train-metrics] %s 采集 %d 样本", id, n)
+				// F-T-02 真机收口：k8s Job 终态探测（exec cat 对 Completed Pod 失败
+				// → 状态永挂 running）——Succeeded 即回写 done（放行队列）。
+				if k8sJobDone != nil {
+					if ok, known := k8sJobDone(id); known && ok {
+						if err := jobMgrDone(id); err == nil {
+							log.Printf("[jobs] %s 完成（k8s Job Succeeded）→ done", id)
+						}
+					}
 				}
 			}
 		}
 	}()
-	consoleH, err := buildConsole(st.DB, reg, q, repo, adminKeyList, cat, loraReg, jobLauncher, authProvider, *authMode, releaseOrch, gwHotRef, roleBindings, groupsFn, usersStore, evalStore, evalRunner, evCfg, billingStore, depCtrl, gwStore, orgUsageStore)
+	consoleH, err := buildConsole(st.DB, reg, q, repo, adminKeyList, cat, loraReg, jobLauncher, authProvider, *authMode, releaseOrch, gwHotRef, roleBindings, groupsFn, usersStore, evalStore, evalRunner, evCfg, billingStore, depCtrl, gwStore, orgUsageStore, jobMgr, hpoStore)
 	if err != nil {
 		log.Fatalf("控制台初始化: %v", err)
 	}
@@ -1365,8 +1411,8 @@ func envOr(key, def string) string {
 	return def
 }
 
-func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl.Repo, keys []string, cat *catalog.Catalog, loraReg *lora.Registry, launch jobs.Launcher, authProvider func(user, secret string) (string, string, error), authMode string, relOrch *release.Orchestrator, gwHotRef *struct{ gw *cloudgw.Gateway }, roleBindings *rbac.RoleBindings, groupsFn func(subject string) []string, us *users.Store, evStore *evals.Store, evRunner *evals.Runner, evalCfg evals.Config, bs *billing.Store, depCtrl *deployment.Controller, gwAdmin *gwAdminStore, orgUsageStore *orgusage.Store) (http.Handler, error) {
-	mgr := jobs.NewManager(db, q, launch)
+func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl.Repo, keys []string, cat *catalog.Catalog, loraReg *lora.Registry, launch jobs.Launcher, authProvider func(user, secret string) (string, string, error), authMode string, relOrch *release.Orchestrator, gwHotRef *struct{ gw *cloudgw.Gateway }, roleBindings *rbac.RoleBindings, groupsFn func(subject string) []string, us *users.Store, evStore *evals.Store, evRunner *evals.Runner, evalCfg evals.Config, bs *billing.Store, depCtrl *deployment.Controller, gwAdmin *gwAdminStore, orgUsageStore *orgusage.Store, jobMgr *jobs.Manager, hpoStore *hpo.Store) (http.Handler, error) {
+	mgr := jobMgr // F-T-02：与 main ticker 共享同一 Manager（终态回写 ReconcileDone 语义）
 	// 真实节点分配：从在线节点取 Hostname（DockerLauncher 经 DOCKER_HOST=ssh://<host> 远程拉起）
 	mgr.AssignNodes = func(n int, spec *jobs.Spec) []string {
 		online, err := reg.List(nil)
@@ -1686,6 +1732,74 @@ func buildConsole(db *sql.DB, reg *node.Registry, q *queue.Queue, repo *modelctl
 			var budget float64
 			_ = orgUsageStore.DB.QueryRow(`SELECT COALESCE(budget_usd,0) FROM orgs WHERE name=?`, org).Scan(&budget)
 			return map[string]any{"org": org, "budget_usd": budget, "month_used_usd": used, "exceeded": exceeded, "month": time.Now().UTC().Format("2006-01")}, nil
+		},
+		// HPO sweep（F-H-01：网格展开 → trial 子任务走 train 面提交 → UpdateTrial 回填）
+		CreateSweep: func(raw []byte) (any, error) {
+			var spec hpo.SweepSpecYAML
+			if err := json.Unmarshal(raw, &spec); err != nil {
+				return nil, fmt.Errorf("sweep spec 解析失败: %w", err)
+			}
+			return hpoStore.Create(spec)
+		},
+		ListSweeps: func() (any, error) { return hpoStore.List() },
+		RunSweep: func(id int64) (any, error) {
+			sw, err := hpoStore.Get(id)
+			if err != nil {
+				return nil, err
+			}
+			submitted := []map[string]any{}
+			for _, tj := range sw.TrialJobs() {
+				yb, _ := json.Marshal(tj.JobYAML)
+				jid, pos, serr := jobMgr.Submit(yb)
+				if serr != nil {
+					return nil, fmt.Errorf("trial %d 提交失败: %w", tj.Trial.Index, serr)
+				}
+				_ = hpoStore.UpdateTrial(id, tj.Trial.Index, hpo.TrialSpec{Index: tj.Trial.Index, Params: tj.Trial.Params, JobID: jid, Status: "queued"})
+				row := map[string]any{"index": tj.Trial.Index, "job_id": jid}
+				if pos != nil {
+					row["queue_position"] = pos.Index
+				}
+				submitted = append(submitted, row)
+			}
+			return map[string]any{"sweep_id": id, "trials_submitted": submitted}, nil
+		},
+		SweepReport: func(id int64) (any, error) {
+			sw, err := hpoStore.Get(id)
+			if err != nil {
+				return nil, err
+			}
+			return hpo.BuildReport(sw), nil
+		},
+		UpdateSweepTrial: func(id int64, index int, raw []byte) (any, error) {
+			var body struct {
+				Index    int               `json:"index"`
+				Params   map[string]string `json:"params,omitempty"`
+				Status   string            `json:"status,omitempty"`
+				JobID    string            `json:"job_id,omitempty"`
+				PassRate *float64          `json:"pass_rate,omitempty"` // 指针=未传不动（避免覆盖 -1 未评测哨兵）
+				AvgScore *float64          `json:"avg_score,omitempty"`
+				Result   string            `json:"result_json,omitempty"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				return nil, err
+			}
+			idx := body.Index
+			if index >= 0 {
+				idx = index
+			}
+			tr := hpo.TrialSpec{Index: idx, Params: body.Params, Status: body.Status, JobID: body.JobID, PassRate: -1}
+			if body.PassRate != nil {
+				tr.PassRate = *body.PassRate
+			}
+			if body.AvgScore != nil {
+				tr.AvgScore = *body.AvgScore
+			}
+			tr.ResultJSON = body.Result
+			if err := hpoStore.UpdateTrial(id, idx, tr); err != nil {
+				return nil, err
+			}
+			sw, _ := hpoStore.Get(id)
+			return hpo.BuildReport(sw), nil
 		},
 		// F-D1-05 零停机滚动升级
 		RollingStart: func(name, newVersion string) (any, error) {
