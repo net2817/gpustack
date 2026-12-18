@@ -53,9 +53,10 @@ type Release struct {
 
 // GateCfg 门禁配置。
 type GateCfg struct {
-	P99Ms      float64 `json:"p99_ms"`      // 0 = 不判
-	ErrorRate  float64 `json:"error_rate"`  // 0 = 不判
-	MinSamples int64   `json:"min_samples"` // 0 = 不判
+	P99Ms       float64 `json:"p99_ms"`       // 0 = 不判
+	ErrorRate   float64 `json:"error_rate"`   // 0 = 不判
+	MinSamples  int64   `json:"min_samples"`  // 0 = 不判
+	MinPassRate float64 `json:"min_pass_rate"` // F-D1-04 评测门禁：0 = 不判；canary 步进前跑评测集，pass_rate 低于阈值自动 abort（百分比 0-100）
 }
 
 // Observation 一步观察结果。
@@ -122,6 +123,10 @@ type Orchestrator struct {
 	NowFn    func() time.Time
 	// ObserveInterval 观察窗采样间隔（默认 5s）
 	ObserveInterval time.Duration
+	// EvalHook F-D1-04 评测门禁（可选）：canary 步进前对新模型跑评测集，
+	// 返回 (passRate 0-100, err)。非 nil 且 gates.MinPassRate>0 时启用——
+	// passRate < MinPassRate → 该步门禁失败 → 自动回滚（与观察窗门禁同一闭环）。
+	EvalHook func(route, newModel string) (float64, error)
 
 	abortsMu sync.Mutex
 	aborts   map[int64]bool // 请求中止的发布 id（Run 观察窗轮询）
@@ -224,6 +229,20 @@ func (o *Orchestrator) Run(id int64) (*Release, error) {
 	}
 	for i, step := range r.Steps {
 		o.setStep(id, i)
+		// F-D1-04 评测门禁（步进前）：MinPassRate>0 且 hook 注入时自动跑评测，
+		// 不达标 → 不推流量、直接回滚（验收：pass_rate < 阈值自动 abort）。
+		if o.EvalHook != nil && r.Gates.MinPassRate > 0 {
+			pr, herr := o.EvalHook(r.Route, r.NewModel)
+			if herr != nil {
+				o.rollback(id, "评测门禁执行失败: "+herr.Error())
+				return o.fail(id, fmt.Sprintf("step%d(%d%%) 评测门禁执行失败: %s", i, step.Weight, herr.Error()))
+			}
+			if pr < r.Gates.MinPassRate {
+				o.rollback(id, fmt.Sprintf("评测门禁失败: pass_rate %.1f%% < %.1f%%", pr, r.Gates.MinPassRate))
+				return o.fail(id, fmt.Sprintf("step%d(%d%%) 评测门禁失败: pass_rate %.1f%% < %.1f%%（自动回滚）",
+					i, step.Weight, pr, r.Gates.MinPassRate))
+			}
+		}
 		// 推进权重：new=step.Weight，old=100-new
 		if err := o.Weights.SetWeights(r.Route, r.NewModel, step.Weight, 100-step.Weight); err != nil {
 			o.rollback(id, "权重推进失败: "+err.Error())

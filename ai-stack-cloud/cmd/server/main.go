@@ -398,6 +398,7 @@ func main() {
 	releaseOrch := &release.Orchestrator{Store: relStore}
 	// 观测源：monitor 系列（engine.p99/<route> 与 usage error 聚合）
 	releaseOrch.Observer = monitorObserver{db: st.DB}
+
 	// 权重：cloudgw 真热更（网关未配置时回落日志占位，发布单仍可编排演练）
 	releaseOrch.Weights = gwHotWeights{ref: gwHotRef}
 	if n, err := releaseOrch.RecoverOrphans(); err != nil {
@@ -532,7 +533,37 @@ func main() {
 		JudgeModel:    *evalJudgeModel,
 		Concurrency:   4,
 	}
-	// F-OB-03 评测-监控闭环（N2）：在线评测周期闭环（PIME_EVAL_LOOP_MODEL/HOURS/RATE 配置；
+
+	// F-D1-04 评测门禁 hook：发布单 gates.min_pass_rate>0 时步进前自动跑评测集
+	// （数据集=PIME_RELEASE_EVAL_DATASET JSONL 路径；未配则 hook 返回错误=门禁失败，不盲推）
+	if evalDatasetPath := envOr("PIME_RELEASE_EVAL_DATASET", ""); evalDatasetPath != "" {
+		releaseOrch.EvalHook = func(route, newModel string) (float64, error) {
+			raw, err := os.ReadFile(evalDatasetPath)
+			if err != nil {
+				return 0, fmt.Errorf("评测集读取 %s: %w", evalDatasetPath, err)
+			}
+			var ds evals.Dataset
+			if err := json.Unmarshal(raw, &ds); err != nil {
+				return 0, fmt.Errorf("评测集解析: %w", err)
+			}
+			if len(ds.Cases) == 0 {
+				return 0, fmt.Errorf("评测集为空")
+			}
+			// 评测对象=发布的新模型（路由名；网关出口语义）
+			res, err := evalRunner.Run(context.Background(), 0, evalStore, evals.Config{
+				Endpoint: evCfg.Endpoint, APIKey: evCfg.APIKey, Model: route,
+				JudgeEndpoint: evCfg.JudgeEndpoint, JudgeModel: evCfg.JudgeModel,
+				Concurrency: 2,
+			}, ds)
+			if err != nil {
+				return 0, err
+			}
+			log.Printf("[release-eval] route=%s model=%s pass_rate=%.1f%% judged=%d/%d",
+				route, newModel, res.PassRate, res.Judged, res.Total)
+			return res.PassRate, nil
+		}
+		log.Printf("发布评测门禁已启用（F-D1-04）：评测集=%s", evalDatasetPath)
+	}	// F-OB-03 评测-监控闭环（N2）：在线评测周期闭环（PIME_EVAL_LOOP_MODEL/HOURS/RATE 配置；
 	// model 空=关闭）——线上采样回流 → LLM-as-Judge → pass_rate 进 monitor 时序
 	started := startEvalLoop(evalLoopConfig{
 		Model:      envOr("PIME_EVAL_LOOP_MODEL", ""),

@@ -2,6 +2,7 @@ package release
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -380,5 +381,100 @@ func TestStepsJSON(t *testing.T) {
 	var gates GateCfg
 	if err := json.Unmarshal([]byte(`{"p99_ms":3000}`), &gates); err != nil || gates.P99Ms != 3000 {
 		t.Errorf("gates json: %v %+v", err, gates)
+	}
+}
+
+// ---- F-D1-04 发布评测门禁（N3，P1）：canary 步进前自动跑评测，不达标自动回滚 ----
+
+// 评测通过 → 发布正常推进到 done。
+func TestEvalGate_Pass(t *testing.T) {
+	o, weights := newOrch(t, &fakeObserver{samples: 50, p99: 80})
+	var called int
+	o.EvalHook = func(route, newModel string) (float64, error) {
+		called++
+		return 92.5, nil // 高于阈值
+	}
+	r, err := o.Create("r", "m@v2", []Step{{Weight: 25, ObserveS: 1}, {Weight: 100, ObserveS: 1}}, GateCfg{MinPassRate: 80, MinSamples: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := o.Run(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Status != StatusDone {
+		t.Fatalf("评测通过应 done: %s (%s)", rel.Status, rel.FailReason)
+	}
+	if called < 2 {
+		t.Fatalf("每步都应跑评测（2 步 ≥2 次）: %d", called)
+	}
+	last := weights()
+	if len(last) == 0 || last[len(last)-1] != "r/m@v2=100:0" {
+		t.Fatalf("末次权重应全量: %v", last)
+	}
+}
+
+// 评测不达标 → 不推流量、直接回滚（fail_reason 带双阈值）。
+func TestEvalGate_FailAbortsBeforeTraffic(t *testing.T) {
+	o, weights := newOrch(t, &fakeObserver{samples: 50, p99: 80})
+	o.EvalHook = func(route, newModel string) (float64, error) {
+		return 65.0, nil // 低于 80
+	}
+	r, err := o.Create("r", "m@v2", []Step{{Weight: 25, ObserveS: 1}, {Weight: 100, ObserveS: 1}}, GateCfg{MinPassRate: 80, MinSamples: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := o.Run(r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Status != StatusRolledBack {
+		t.Fatalf("评测不达标应回滚: %s", rel.Status)
+	}
+	if !strings.Contains(rel.FailReason, "pass_rate 65.0% < 80.0%") {
+		t.Fatalf("fail_reason 应含双阈值: %s", rel.FailReason)
+	}
+	// 关键验收：无正向流量推进（rollback 复位 0:100 是安全网，允许）
+	calls := weights()
+	for _, c := range calls {
+		// "r/m@v2=NEW:OLD" 形态；NEW>0 即推了流量
+		var newW int
+		if _, err := fmt.Sscanf(strings.Split(c, "=")[1], "%d", &newW); err == nil && newW > 0 {
+			t.Fatalf("评测失败不应有正向权重推进: %v", calls)
+		}
+	}
+	if len(calls) == 0 || calls[len(calls)-1] != "r/m@v2=0:100" {
+		t.Fatalf("应有 rollback 复位调用: %v", calls)
+	}
+}
+
+// hook 报错 → 回滚（评测基建故障也算门禁失败——发布侧不盲推）。
+func TestEvalGate_HookErrorAborts(t *testing.T) {
+	o, _ := newOrch(t, &fakeObserver{samples: 50, p99: 80})
+	o.EvalHook = func(route, newModel string) (float64, error) {
+		return 0, contextErr
+	}
+	r, _ := o.Create("r", "m@v2", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{MinPassRate: 80, MinSamples: 0})
+	rel, _ := o.Run(r.ID)
+	if rel.Status != StatusRolledBack || !strings.Contains(rel.FailReason, "评测门禁执行失败") {
+		t.Fatalf("hook 报错应回滚: %+v", rel)
+	}
+}
+
+// MinPassRate=0（默认）且 hook 已注入 → 不跑评测（向后兼容）。
+func TestEvalGate_DisabledByDefault(t *testing.T) {
+	o, _ := newOrch(t, &fakeObserver{samples: 50, p99: 80})
+	var called int
+	o.EvalHook = func(route, newModel string) (float64, error) {
+		called++
+		return 0, nil
+	}
+	r, _ := o.Create("r", "m@v2", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{MinSamples: 0})
+	rel, _ := o.Run(r.ID)
+	if rel.Status != StatusDone {
+		t.Fatalf("无 MinPassRate 应照常 done: %s", rel.Status)
+	}
+	if called != 0 {
+		t.Fatalf("MinPassRate=0 不应调 hook: %d", called)
 	}
 }
