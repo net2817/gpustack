@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"ai-stack-cloud/internal/abuse"
 	"ai-stack-cloud/internal/auth"
 	"ai-stack-cloud/internal/autoscaler"
 	"ai-stack-cloud/internal/billing"
@@ -39,6 +40,7 @@ import (
 	"ai-stack-cloud/internal/lora"
 	"ai-stack-cloud/internal/modelctl"
 	"ai-stack-cloud/internal/monitor"
+	"ai-stack-cloud/internal/focus"
 	"ai-stack-cloud/internal/manifest"
 	"ai-stack-cloud/internal/node"
 	"ai-stack-cloud/internal/otelmap"
@@ -736,6 +738,73 @@ func main() {
 			autoscaleOnce(depCtrl, autoscaleScaler, engineSignalProvider(depCtrl, traceStore, time.Now()), log.Printf)
 		}
 	}()
+
+	// F-B-04 异常用量检测（N2）：每小时一轮（Key 突增/错误率突增/深夜高频），
+	// 发现接 notify（--notify-config 配置时；60s 去重由 Notifier 自带）。
+	// F-B-03 预算告警同轮：项目月度成本 ≥ budget_usd → 告警（同账期一次）。
+	if err := focus.EnsureBudgetSchema(st.DB); err != nil {
+		log.Printf("预算 schema: %v", err)
+	}
+	focusExporter := focus.New(st.DB)
+	abuseChecker := abuse.New(st.DB)
+	if off := envInt("PIME_ABUSE_OFFHOURS_START", -1); off >= 0 {
+		abuseChecker.OffHoursStart = off
+		abuseChecker.OffHoursEnd = envInt("PIME_ABUSE_OFFHOURS_END", 6)
+	}
+	go func() {
+		tk := time.NewTicker(time.Hour)
+		defer tk.Stop()
+		for range tk.C {
+			findings, err := abuseChecker.Check()
+			if err != nil {
+				log.Printf("[abuse] 检测失败: %v", err)
+				continue
+			}
+			for _, f := range findings {
+				log.Printf("[abuse] %s: %s", f.Kind, f.Detail)
+				if notifier != nil {
+					na := notify.Alert{
+						TS: time.Now().UTC().Format(time.RFC3339), Rule: "abuse-" + f.Kind,
+						Series: f.Subject, Value: f.Value, Severity: "warning", Message: f.Detail,
+					}
+					go func(na notify.Alert) { _ = notifier.Notify(context.Background(), na) }(na)
+				}
+			}
+			// 预算触顶（F-B-03）
+			alerts, err := focusExporter.CheckBudgets()
+			if err != nil {
+				log.Printf("[budget] 检测失败: %v", err)
+				return
+			}
+			for _, b := range alerts {
+				msg := fmt.Sprintf("项目 %s 月度成本 %.2f USD 已达预算 %.2f USD（%.0f%%）",
+					b.Project, b.SpentUSD, b.BudgetUSD, b.UsedPct)
+				log.Printf("[budget] %s", msg)
+				if notifier != nil {
+					na := notify.Alert{
+						TS: time.Now().UTC().Format(time.RFC3339), Rule: "budget-exceeded",
+						Series: b.Project, Value: b.SpentUSD, Threshold: b.BudgetUSD,
+						Severity: "critical", Message: msg,
+					}
+					go func(na notify.Alert) { _ = notifier.Notify(context.Background(), na) }(na)
+				}
+			}
+		}
+	}()
+
+	// F-B-03 FOCUS 1.3 成本报导出（CSV；财务侧 chargeback/showback）
+	mux.HandleFunc("/api/v1/focus/export", func(w http.ResponseWriter, r *http.Request) {
+		month := r.URL.Query().Get("month")
+		csv, _, err := focusExporter.CSV(month)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=prime-focus-%s.csv",
+			map[bool]string{true: month, false: time.Now().UTC().Format("2006-01")}[month != ""]))
+		_, _ = w.Write(csv)
+	})
 
 	// Deployment 控制器：引擎 OTLP 端点 + 周期收敛（5s；幂等，无部署时为空转）
 	depDocker.OTELEndpoint = otelEndpoint
