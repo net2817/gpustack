@@ -49,6 +49,9 @@ type Spec struct {
 	AuthToken    string `yaml:"-" json:"auth_token,omitempty"` // 运行时生成/读取（凭据面，不入 YAML）
 	// F-T-05/F-T-02 训练指标与容错策略（N4 内联段；nil=默认通路）
 	TrainMetrics *TrainMetricsSpec `yaml:"train_metrics,omitempty" json:"train_metrics,omitempty"`
+	// F-T-08 交互式时限治理（对标 Run:ai runtime-rules）：任务最大运行时长（分钟，
+	// 0=不限）——超时自动终止并记录（notify 通知所有者由装配层把过期列表外推）
+	MaxRuntimeMinutes int `yaml:"max_runtime_minutes" json:"max_runtime_minutes,omitempty"`
 }
 
 // ParseSpec 解析 YAML。
@@ -111,13 +114,14 @@ type Manager struct {
 }
 
 type liveState struct {
-	spec     *Spec
-	handles  []string
-	sshAddr  string
-	nodes    []string
-	lastAct  time.Time // dev: 最后活跃时间（空闲回收）
-	attempts int
-	token    string // F-T-03 环境访问 token（空=InsecureAuth 关闭了鉴权）
+	spec      *Spec
+	handles   []string
+	sshAddr   string
+	nodes     []string
+	lastAct   time.Time // dev: 最后活跃时间（空闲回收）
+	startedAt time.Time // F-T-08: 运行起点（时长上限判定）
+	attempts  int
+	token     string // F-T-03 环境访问 token（空=InsecureAuth 关闭了鉴权）
 }
 
 // NewManager 创建。
@@ -203,7 +207,7 @@ func (m *Manager) start(jobID string, spec *Spec, raw string) error {
 	m.mu.Lock()
 	m.live[jobID] = &liveState{
 		spec: spec, handles: handles, sshAddr: sshAddr, nodes: nodes,
-		lastAct: m.NowFn(), attempts: att, token: token,
+		lastAct: m.NowFn(), startedAt: m.NowFn(), attempts: att, token: token,
 	}
 	m.mu.Unlock()
 	// 运行记账回公平队列（F-C03/C10：配额以运行数为准）
@@ -405,6 +409,34 @@ func (m *Manager) ReclaimIdle() ([]string, error) {
 		}
 	}
 	return reclaimed, nil
+}
+
+// ReclaimExpired F-T-08 时限治理：MaxRuntimeMinutes>0 的任务运行超时 → 终止并标记
+// expired（区别于 done——调度侧语义：到期不是完成）。返回过期 jobID 列表（装配层
+// 转 notify 通知所有者，PRD 验收「超时限交互任务自动终止并通知」）。
+func (m *Manager) ReclaimExpired() ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var expired []string
+	now := m.NowFn()
+	for id, st := range m.live {
+		maxMin := st.spec.MaxRuntimeMinutes
+		if maxMin <= 0 {
+			continue // 0=不限
+		}
+		if now.Sub(st.startedAt) >= time.Duration(maxMin)*time.Minute {
+			if err := m.Launch.Stop(st.handles); err != nil {
+				return expired, fmt.Errorf("终止超时任务 %s 失败: %w", id, err)
+			}
+			_ = m.persist(id, st.spec, "expired", "")
+			delete(m.live, id)
+			m.mu.Unlock()
+			m.release(st.spec)
+			m.mu.Lock()
+			expired = append(expired, id)
+		}
+	}
+	return expired, nil
 }
 
 // Complete 训练任务结束（成功/失败）。

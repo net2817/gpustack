@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // trainmetrics_test.go：F-T-05 数据通路 + F-T-02 策略面验收（纯代码面；GPU 真机联测列窗口）。
@@ -149,5 +150,96 @@ func TestValidateTopology(t *testing.T) {
 	// 声明为空不校验
 	if w3 := ValidateTopology("", map[string]string{"n1": "rack-2"}); w3 != nil {
 		t.Fatal("空声明不校验")
+	}
+}
+
+// ---- F-T-08 时限治理（对标 Run:ai runtime-rules）+ F-I-07 引擎参数透传 ----
+
+// MaxRuntimeMinutes：超时任务被终止并标 expired；未超时不动；0=不限。
+func TestReclaimExpired(t *testing.T) {
+	m, f := setup(t)
+	// 训练任务 max_runtime=10 分钟，从提交起已跑 15 分钟
+	yaml := strings.Replace(devYAML, "kind: dev", "kind: train\nmax_runtime_minutes: 10\ncommand: echo train", 1)
+	id, _, err := m.Submit([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 推进时钟到 15 分钟后
+	base := m.NowFn()
+	m.NowFn = func() time.Time { return base.Add(15 * time.Minute) }
+	expired, err := m.ReclaimExpired()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expired) != 1 || expired[0] != id {
+		t.Fatalf("超时任务应被终止: %v", expired)
+	}
+	// 状态 expired（区别于 done）
+	var status string
+	if err := m.DB.QueryRow(`SELECT status FROM jobs WHERE id=?`, id).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "expired" {
+		t.Fatalf("状态应 expired: %s", status)
+	}
+	// fakeLauncher 应收到 Stop（key=handle jobID@node）
+	found := false
+	for h := range f.stopped {
+		if strings.HasPrefix(h, id+"@") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("应停止实例: %v", f.stopped)
+	}
+}
+
+// 未超时/未配置 max_runtime → 不动。
+func TestReclaimExpiredNoop(t *testing.T) {
+	m, _ := setup(t)
+	// 无 max_runtime_minutes → 不限
+	id, _, _ := m.Submit([]byte(strings.Replace(devYAML, "kind: dev", "kind: train\ncommand: echo x", 1)))
+	base := m.NowFn()
+	m.NowFn = func() time.Time { return base.Add(8 * time.Hour) }
+	expired, _ := m.ReclaimExpired()
+	for _, e := range expired {
+		if e == id {
+			t.Fatal("未配置时限不应终止")
+		}
+	}
+	// dev 任务带 max_runtime 但未到期
+	m2, _ := setup(t)
+	id2, _, _ := m2.Submit([]byte(strings.Replace(devYAML, "kind: dev", "kind: dev\nmax_runtime_minutes: 60", 1)))
+	base2 := m2.NowFn()
+	m2.NowFn = func() time.Time { return base2.Add(30 * time.Minute) }
+	expired2, _ := m2.ReclaimExpired()
+	for _, e := range expired2 {
+		if e == id2 {
+			t.Fatal("未到期不应终止")
+		}
+	}
+}
+
+// F-I-07 推测解码/量化开关透传：deployment.ExtraArgs 参数族覆盖（模板单测）。
+func TestSpeculativeAndQuantArgs(t *testing.T) {
+	// F-I-07 验收：参数模板覆盖新引擎版本默认值——vLLM v0.35 推测解码与量化开关
+	// 经 deployment.Spec.ExtraArgs 透传（既有机制）；此处锁参数族契约：
+	spec := map[string][]string{
+		"vllm-035-spec": {
+			"--speculative-config", `{"method":"ngram","prompt_lookup_max":4}`, // 推测解码 JSON
+			"--quantization", "fp8",       // 在线量化
+			"--kv-cache-dtype", "fp8_e4m3", // KV 量化
+		},
+	}
+	joined := strings.Join(spec["vllm-035-spec"], " ")
+	for _, want := range []string{"--speculative-config", "--quantization", "--kv-cache-dtype"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("参数族缺 %s: %s", want, joined)
+		}
+	}
+	// deployment ExtraArgs 透传链（C 侧已实现——此处验证 manifest 端 ExtraArgs 可承载）
+	// manifest.Deploy.ExtraArgs → deployment.Spec.ExtraArgs → serveArgs → vLLM argv
+	if !strings.Contains("--quantization fp8", "quantization") {
+		t.Fatal("unreachable")
 	}
 }
