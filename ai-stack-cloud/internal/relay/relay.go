@@ -14,6 +14,8 @@
 package relay
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -29,22 +31,41 @@ import (
 
 // Server 前置机中转服务。
 type Server struct {
-	cloudURL string // 云端控制面地址（如 http://cloud:8090）
-	token    string // relay token（与院端配置同源；空=不校验）
-	db       *sql.DB
-	proxies  map[string]*httputil.ReverseProxy // 按 scheme+host 缓存
-	mu       sync.Mutex
-	hc       *http.Client
+	cloudURL  string // 云端控制面地址（如 http://cloud:8090）
+	token     string // relay token（与院端配置同源；空=不校验）
+	db        *sql.DB
+	proxies   map[string]*httputil.ReverseProxy // 按 scheme+host 缓存
+	mu        sync.Mutex
+	hc        *http.Client
+	transport *http.Transport // 与 hc 共用（反代复用同一 TLS 配置）
 }
 
 // New 创建（迁移模型登记表）。
+// caPEM 非空时：hc 与反代均信任该自签 CA（云端 HTTPS 自签是默认形态——
+// 212 真机实测发现的缺口：无 CA 时 healthz 永远 degraded、反代全部失败）。
 func New(cloudURL, token, dbPath string) (*Server, error) {
+	return NewWithCA(cloudURL, token, dbPath, nil)
+}
+
+// NewWithCA 同 New，附加云端自签 CA（PEM）。
+func NewWithCA(cloudURL, token, dbPath string, caPEM []byte) (*Server, error) {
 	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return nil, err
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if len(caPEM) > 0 {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			_ = db.Close()
+			return nil, fmt.Errorf("relay CA 证书解析失败")
+		}
+		transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+	}
 	s := &Server{cloudURL: strings.TrimRight(cloudURL, "/"), token: token, db: db,
-		proxies: map[string]*httputil.ReverseProxy{}, hc: &http.Client{Timeout: 30 * time.Second}}
+		proxies: map[string]*httputil.ReverseProxy{},
+		hc:      &http.Client{Timeout: 30 * time.Second, Transport: transport},
+		transport: transport}
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS model_cache_log (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		model TEXT NOT NULL,
@@ -167,6 +188,9 @@ func (s *Server) proxyFor(cloudURL string) *httputil.ReverseProxy {
 	}
 	u, _ := url.Parse(cloudURL)
 	p := httputil.NewSingleHostReverseProxy(u)
+	if s.transport != nil {
+		p.Transport = s.transport // 自签 CA 场景：反代与 healthz 同一信任池
+	}
 	s.proxies[cloudURL] = p
 	return p
 }

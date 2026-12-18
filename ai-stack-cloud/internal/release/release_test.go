@@ -59,15 +59,19 @@ func itoa(n int) string {
 
 // fakeObserver 窗口观测（可编程样本数）。
 type fakeObserver struct {
-	samples  int64
-	p99      float64
-	errPct   float64
-	failFrom int // 从第 N 次 Observe 开始返回错误（模拟断流）
-	calls    int
+	samples   int64
+	p99       float64
+	errPct    float64
+	failFrom  int // 从第 N 次 Observe 起全部报错（模拟断流）
+	failEvery int // 每第 N 次 Observe 报错（模拟间歇断流，每窗仍有成功观测）
+	calls     int
 }
 
 func (f *fakeObserver) Observe(route string, from time.Time) (int64, float64, float64, error) {
 	f.calls++
+	if f.failEvery > 0 && f.calls%f.failEvery == 0 {
+		return 0, 0, 0, contextErr
+	}
 	if f.failFrom > 0 && f.calls > f.failFrom {
 		return 0, 0, 0, contextErr
 	}
@@ -187,6 +191,134 @@ func TestCreate_StepValidation(t *testing.T) {
 	}
 	if _, err := o.Create("r", "m", []Step{}, GateCfg{}); err == nil {
 		t.Error("空 steps 应拒绝")
+	}
+}
+
+// RecoverOrphans：孤儿发布启动收尾（全部自动回滚 + 释放同路由触发器）。
+func TestRecoverOrphans(t *testing.T) {
+	o, _ := newOrch(t, &fakeObserver{samples: 10})
+	// 造 3 个非终态孤儿 + 1 个终态
+	for _, st := range []string{StatusPending, StatusPromoting, StatusCanary} {
+		r, err := o.Create("r-"+st, "m@v2", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.Store.DB.Exec(`UPDATE releases SET status=? WHERE id=?`, st, r.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r4, err := o.Create("r-done", "m@v2", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Store.DB.Exec(`UPDATE releases SET status=? WHERE id=?`, StatusDone, r4.ID); err != nil {
+		t.Fatal(err)
+	}
+	n, err := o.RecoverOrphans()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("应收尾 3 个孤儿，得到 %d", n)
+	}
+	// 终态后同路由可再创建（触发器已释放）
+	for _, route := range []string{"r-pending", "r-promoting", "r-canary"} {
+		if _, err := o.Create(route, "m@v3", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{}); err != nil {
+			t.Fatalf("孤儿收尾后 %s 应可再创建: %v", route, err)
+		}
+	}
+}
+
+// pending 态 Abort 直接终态（212 真机发现的同路由锁死 bug 回归）：
+// pending 发布不释放同路由唯一触发器 → 后续 Create 全部被拒。
+func TestAbortPendingReleasesRouteTrigger(t *testing.T) {
+	o, _ := newOrch(t, &fakeObserver{samples: 10})
+	r, err := o.Create("r", "m@v2", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status != StatusPending {
+		t.Fatalf("新建发布应为 pending，得到 %s", r.Status)
+	}
+	ab, err := o.Abort(r.ID)
+	if err != nil {
+		t.Fatalf("pending Abort: %v", err)
+	}
+	if ab.Status != StatusRolledBack {
+		t.Fatalf("pending Abort 应直接终态 rolled_back，得到 %s（fail_reason=%s）", ab.Status, ab.FailReason)
+	}
+	// 触发器释放：同路由可再次创建
+	if _, err := o.Create("r", "m@v3", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{}); err != nil {
+		t.Fatalf("Abort 后同路由应可再创建: %v", err)
+	}
+	// rolling_back 孤儿（服务崩溃残留）同样要能被 Abort 收尾释放
+	r2, err := o.Create("r2", "m@v2", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.Store.DB.Exec(`UPDATE releases SET status='rolling_back' WHERE id=?`, r2.ID); err != nil {
+		t.Fatal(err)
+	}
+	ab2, err := o.Abort(r2.ID)
+	if err != nil {
+		t.Fatalf("rolling_back Abort: %v", err)
+	}
+	if ab2.Status != StatusRolledBack {
+		t.Fatalf("rolling_back Abort 应终态，得到 %s", ab2.Status)
+	}
+	if _, err := o.Create("r2", "m@v3", []Step{{Weight: 100, ObserveS: 1}}, GateCfg{}); err != nil {
+		t.Fatalf("rolling_back Abort 后同路由应可再创建: %v", err)
+	}
+}
+
+// 观察源断流（流量停止 → no samples）后，窗口结束必须仍能收尾，
+// 不能永远卡在观察窗（212 真机发现的死循环 bug 回归）。
+// 场景①：窗口内有过成功观测，之后断流 → 用最后观测过门禁，正常 done。
+func TestRun_ObserveErrorStillAdvances(t *testing.T) {
+	// failEvery=2：间歇断流，每个观察窗仍有成功观测
+	o, weights := newOrch(t, &fakeObserver{samples: 50, p99: 80, errPct: 0, failEvery: 2})
+	r, err := o.Create("r", "m@v2", []Step{{Weight: 25, ObserveS: 1}, {Weight: 100, ObserveS: 1}}, GateCfg{MinSamples: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *Release, 1)
+	go func() {
+		rel, _ := o.Run(r.ID)
+		done <- rel
+	}()
+	select {
+	case rel := <-done:
+		if rel == nil || rel.Status != StatusDone {
+			t.Fatalf("断流后应按窗口收尾（终态 done），得到 %+v", rel)
+		}
+		calls := weights()
+		if len(calls) == 0 || calls[len(calls)-1] != "r/m@v2=100:0" {
+			t.Fatalf("末次权重应为全量 100:0，得到 %v", calls)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run 卡在观察窗未收尾（deadline 被 continue 跳过的死循环）")
+	}
+}
+
+// 场景②：全程无样本（灰度无实例/断流）→ 快速 rolled_back，不挂死。
+func TestRun_AllObserveFailsFailsFast(t *testing.T) {
+	o, _ := newOrch(t, &fakeObserver{failFrom: 1}) // 全部 Observe 报错
+	r, err := o.Create("r", "m@v2", []Step{{Weight: 25, ObserveS: 1}, {Weight: 100, ObserveS: 1}}, GateCfg{MinSamples: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan *Release, 1)
+	go func() {
+		rel, _ := o.Run(r.ID)
+		done <- rel
+	}()
+	select {
+	case rel := <-done:
+		if rel == nil || rel.Status != StatusRolledBack {
+			t.Fatalf("全程无样本应按门禁失败回滚，得到 %+v", rel)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("全程无样本时 Run 挂死在观察窗")
 	}
 }
 

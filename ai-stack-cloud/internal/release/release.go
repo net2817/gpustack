@@ -241,15 +241,18 @@ func (o *Orchestrator) Run(id int64) (*Release, error) {
 			if o.isAborted(id) {
 				return o.fail(id, "人工中止（观察窗中断）")
 			}
+			// deadline 判断必须在 Observe 之前：流量停止后滑动窗口变空，
+			// Observe 会持续报 no samples——若先 continue 跳过 deadline 判断，
+			// 发布会永远卡在观察窗（212 真机实测发现的死循环 bug）。
+			if o.now().After(deadline) {
+				break
+			}
 			samples, p99, errPct, err := o.Observer.Observe(r.Route, o.now().Add(-time.Duration(step.ObserveS)*time.Second))
 			if err != nil {
 				continue
 			}
 			last = Observation{Samples: samples, P99Ms: p99, ErrorPct: errPct}
 			last.Pass, last.Reason = evalGates(r.Gates, last, baselineP99)
-			if o.now().After(deadline) {
-				break
-			}
 		}
 		o.setStatus(id, StatusCanary, "")
 		if !last.Pass {
@@ -267,6 +270,11 @@ func (o *Orchestrator) Run(id int64) (*Release, error) {
 }
 
 // Abort 中止（幂等回滚）。
+// pending/rolling_back 态：Run 未启动或已过回滚点，无观察窗循环在跑，
+// 直接置终态 rolled_back（否则同路由唯一触发器永远不释放，后续 Create
+// 全部被拒——212 真机实测发现的锁死 bug；服务崩溃后孤儿发布同理）。
+// promoting/canary 态：置 aborts 标记，Run 的观察窗循环轮询到后走 fail 收尾
+// （不能直接改终态：活动 Run 随后的 setStatus 会把 rolled_back 覆盖回 canary/done）。
 func (o *Orchestrator) Abort(id int64) (*Release, error) {
 	r, err := o.Get(id)
 	if err != nil {
@@ -275,11 +283,44 @@ func (o *Orchestrator) Abort(id int64) (*Release, error) {
 	if r.Status == StatusDone || r.Status == StatusRolledBack {
 		return nil, fmt.Errorf("发布 %d 已终态（%s）", id, r.Status)
 	}
+	if r.Status == StatusPending || r.Status == StatusRollingBack {
+		o.rollback(id, "人工中止")
+		return o.fail(id, "人工中止")
+	}
 	o.abortMu()
 	o.aborts[id] = true
 	o.abortMuUnlock()
 	o.rollback(id, "人工中止")
 	return o.Get(id)
+}
+
+// RecoverOrphans 服务启动时收尾孤儿发布（上次进程崩溃/重启遗留的非终态）。
+// 全部按 rolled_back 收尾：发布进行中进程没了，权重状态不可知，回滚到基线
+// 是最安全终态；网关叠加层在内存中，重启即清空，这里只需释放同路由唯一
+// 触发器并留下可审计的终态记录（《灰度发布方案》风险表「控制器崩溃」项）。
+// 仅应在启动路径、任何 Run 开始之前调用。
+func (o *Orchestrator) RecoverOrphans() (int, error) {
+	rows, err := o.Store.DB.Query(`SELECT id FROM releases WHERE status IN ('pending','promoting','canary','rolling_back')`)
+	if err != nil {
+		return 0, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	for _, id := range ids {
+		o.rollback(id, "服务重启中断，自动回滚")
+		_, _ = o.fail(id, "服务重启中断，自动回滚")
+	}
+	return len(ids), nil
 }
 
 func (o *Orchestrator) abortMu() {

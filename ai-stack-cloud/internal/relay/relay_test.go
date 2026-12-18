@@ -1,16 +1,119 @@
 package relay
 
 import (
+	cryptorand "crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
+
+// 自签 CA + 用它签发 TLS 服务器的证书（NewWithCA 真机缺口回归用）。
+func makeTestCA(t *testing.T) (caPEM []byte, srv *httptest.Server) {
+	t.Helper()
+	key, err := rsa.GenerateKey(cryptorand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "relay-test-ca"},
+		NotBefore:    time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		IsCA: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(cryptorand.Reader, &tpl, &tpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+
+	srvKey, err := rsa.GenerateKey(cryptorand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTpl := x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	srvDer, err := x509.CreateCertificate(cryptorand.Reader, &srvTpl, caCert, &srvKey.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTLS := &tls.Certificate{Certificate: [][]byte{srvDer}, PrivateKey: srvKey}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"cloud":"ok"}`))
+	})
+	srv = httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{*srvTLS}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return caPEM, srv
+}
+
+// NewWithCA：云端 HTTPS 自签场景，relay 必须带 CA 才能反代/healthz（212 真机缺口回归）。
+func TestNewWithCA_ProxyAndHealth(t *testing.T) {
+	caPEM, cloud := makeTestCA(t)
+
+	dbPath := filepath.Join(t.TempDir(), "relay-ca.db")
+	s, err := NewWithCA(cloud.URL, "", dbPath, caPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	rs := httptest.NewServer(s.Handler())
+	t.Cleanup(rs.Close)
+
+	// healthz 应 ok（无 CA 时这里会 degraded）
+	resp, err := http.Get(rs.URL + "/relay/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		CloudReachable bool `json:"cloud_reachable"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if !out.CloudReachable {
+		t.Error("带 CA 时 healthz 应可达（cloud_reachable=true）")
+	}
+
+	// 反代透传应 200
+	resp2, err := http.Get(rs.URL + "/pime/agent/heartbeat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Errorf("带 CA 反代应 200，得到 %d", resp2.StatusCode)
+	}
+
+	// 错 CA（空）应解析失败
+	if _, err := NewWithCA(cloud.URL, "", filepath.Join(t.TempDir(), "x.db"), []byte("not-pem")); err == nil {
+		t.Error("非法 PEM 应报错")
+	}
+}
 
 func newRelay(t *testing.T, token string) (*Server, *httptest.Server, *httptest.Server) {
 	t.Helper()

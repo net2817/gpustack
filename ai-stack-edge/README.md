@@ -174,7 +174,7 @@ go test ./... -cover
 | 4 | 用量采集 | 本地 SQLite、CSV 导出、在线上报 | 3 天 |
 | 5 | 状态页 | 卡型、模式、模型、用量的只读展示 | 3 天 |
 | 6 | 安装器 | 前置检查、驱动检测、幂等安装 | 5 天 |
-| 7 | 中转服务 | relay 模式的前置机转发与模型缓存 | 4 天 |
+| 7 | ~~中转服务~~ | 已收口（12-16）：前置机 relay 在 **ai-stack-cloud** `internal/relay`（`--relay` 启用 /pime/* 反代 + token 校验 + 模型登记 HotModels，7 测试 + 心跳经 relay 实测）；edge 形态 C 只需 agent `--endpoint` 指向前置机 + `--relay-token`（12-18 已支持 X-Relay-Token 头） | — |
 
 ---
 

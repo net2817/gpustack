@@ -79,6 +79,7 @@ func main() {
 		relayEnabled      = flag.Bool("relay", envOr("PIME_RELAY", "") != "", "启用院内前置机中转（B4：/pime/* 反代到云端）")
 		relayToken        = flag.String("relay-token", envOr("PIME_RELAY_TOKEN", ""), "relay token（与院端 relay.token_file 同源；空=不校验）")
 		relayCloudURL     = flag.String("relay-cloud-url", envOr("PIME_RELAY_CLOUD", "http://127.0.0.1:8090"), "中转目标云端地址（默认本控制面）")
+		relayCACert       = flag.String("relay-ca-cert", envOr("PIME_RELAY_CA", ""), "云端自签 CA 路径（relay → https 云端时必配，否则反代与 healthz 永远失败）")
 		authMode          = flag.String("auth-mode", envOr("PIME_AUTH_MODE", "local"), "认证模式 local/ldap/oidc（A1）")
 		ldapURL           = flag.String("ldap-url", envOr("PIME_LDAP_URL", "ldap://127.0.0.1:389"), "LDAP 目录地址")
 		ldapBindDN        = flag.String("ldap-bind-dn", envOr("PIME_LDAP_BIND_DN", "uid=%s,ou=people,dc=prime,dc=cn"), "LDAP bind DN 模板（%s=用户名）")
@@ -167,7 +168,15 @@ func main() {
 	// A3：信任导出（院端 certs/cloud-ca.crt 即此文件；无需鉴权，公钥材料）
 	// ---------- B4 院内前置机中转（可选） ----------
 	if *relayEnabled {
-		rs, err := relay.New(*relayCloudURL, *relayToken, filepath.Join(*tlsCertDir, "relay.db"))
+		var caPEM []byte
+		if *relayCACert != "" {
+			var err error
+			caPEM, err = os.ReadFile(*relayCACert)
+			if err != nil {
+				log.Fatalf("relay CA 证书读取: %v", err)
+			}
+		}
+		rs, err := relay.NewWithCA(*relayCloudURL, *relayToken, filepath.Join(*tlsCertDir, "relay.db"), caPEM)
 		if err != nil {
 			log.Fatalf("relay 初始化: %v", err)
 		}
@@ -384,6 +393,11 @@ func main() {
 	releaseOrch.Observer = monitorObserver{db: st.DB}
 	// 权重：cloudgw 真热更（网关未配置时回落日志占位，发布单仍可编排演练）
 	releaseOrch.Weights = gwHotWeights{ref: gwHotRef}
+	if n, err := releaseOrch.RecoverOrphans(); err != nil {
+		log.Printf("发布孤儿收尾失败: %v", err)
+	} else if n > 0 {
+		log.Printf("发布孤儿收尾: %d 个非终态发布已自动回滚（服务重启中断）", n)
+	}
 	log.Printf("发布控制器权重热更：已接线 cloudgw（SetRouteWeights；网关未配置时返回明确错误）")
 
 	// ---------- A1 统一认证 Provider 构建（groups 供 A2 RBAC 映射） ----------

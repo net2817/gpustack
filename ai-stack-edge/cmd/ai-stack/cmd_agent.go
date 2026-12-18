@@ -21,7 +21,7 @@ import (
 )
 
 func cmdAgent(args []string) error {
-	var endpointStr, nodeID, mode, caCertPath string
+	var endpointStr, nodeID, mode, caCertPath, relayToken string
 	var intervalS int
 	intervalS = 15
 	nodeID, _ = os.Hostname()
@@ -53,6 +53,11 @@ func cmdAgent(args []string) error {
 			caCertPath = args[i]
 		case strings.HasPrefix(args[i], "--ca-cert="):
 			caCertPath = strings.TrimPrefix(args[i], "--ca-cert=")
+		case args[i] == "--relay-token" && i+1 < len(args):
+			i++
+			relayToken = args[i]
+		case strings.HasPrefix(args[i], "--relay-token="):
+			relayToken = strings.TrimPrefix(args[i], "--relay-token=")
 		default:
 			return fmt.Errorf("未知参数: %s", args[i])
 		}
@@ -85,7 +90,18 @@ func cmdAgent(args []string) error {
 			"id": nodeID, "hostname": hn, "address": addr, "mode": mode,
 			"gpus": gpus, "agent_version": version,
 		})
-		resp, err := client.Post(url, "application/json", bytes.NewReader(payload))
+		resp, err := func() (*http.Response, error) {
+		req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		// B4 形态 C：endpoint 指向院内前置机时带 relay token（前置机校验后转发云端）
+		if relayToken != "" {
+			req.Header.Set("X-Relay-Token", relayToken)
+		}
+		return client.Do(req)
+	}()
 		if err != nil {
 			fmt.Printf("%s 上报失败（下轮重试）: %v\n", time.Now().Format("15:04:05"), err)
 		} else {
