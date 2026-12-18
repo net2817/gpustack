@@ -2,7 +2,7 @@
 # gpu01 真机 Deployment 闭环验证（K8s Pod）：创建 → running → 网关推理 → 缩 0 → 删除
 # 用法：bash /tmp/gpu01-dep-e2e.sh
 set -u
-K="X-API-Key: pime-gpu01-admin"
+K="X-API-Key: ${GPU01_ADMIN_KEY:-}"
 B=http://127.0.0.1:18090
 GW=http://127.0.0.1:18091
 NAME=qwen05b-dep
@@ -31,7 +31,7 @@ echo "== 3. Pod 状态"
 kubectl get pods -n pime -o wide 2>&1 | head -6
 
 echo "== 4. 网关推理（model=$NAME）"
-curl -s -m 30 $GW/v1/chat/completions -H "Authorization: Bearer sk-gpu01-biz" -H "Content-Type: application/json" \
+curl -s -m 30 $GW/v1/chat/completions -H "Authorization: Bearer ${GPU01_BIZ_KEY:-}" -H "Content-Type: application/json" \
   -d "{\"model\":\"$NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"1+1=?\"}],\"max_tokens\":16}" | head -c 400; echo
 
 echo "== 5. 缩到 0（期望副本=0）"
@@ -46,7 +46,7 @@ else: print('empty')
 echo "-- Pod 应已删除"
 kubectl get pods -n pime 2>&1 | head -5
 echo "-- 路由应已摘除（期望 404）"
-curl -s -m 10 -o /tmp/gw404.txt -w "gw=%{http_code}\n" $GW/v1/chat/completions -H "Authorization: Bearer sk-gpu01-biz" -H "Content-Type: application/json" \
+curl -s -m 10 -o /tmp/gw404.txt -w "gw=%{http_code}\n" $GW/v1/chat/completions -H "Authorization: Bearer ${GPU01_BIZ_KEY:-}" -H "Content-Type: application/json" \
   -d "{\"model\":\"$NAME\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":8}"
 head -c 200 /tmp/gw404.txt; echo
 

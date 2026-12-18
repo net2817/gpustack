@@ -1,6 +1,6 @@
 #!/bin/bash
 # 212 验证：PRIME 品牌 + 网关 Key/Adapter 控制台管理
-K="X-API-Key: pime-212-admin"
+K="X-API-Key: ${ADMIN_KEY:-}"
 B=https://172.25.1.212:8090
 GW=https://172.25.1.212:8091
 CA=/data/pime/pki/ca.crt
@@ -9,7 +9,7 @@ curl -sk --cacert $CA -o /tmp/pg.html -w "page=%{http_code}\n" $B/
 echo "PRIME字样=$(grep -o 'PRIME' /tmp/pg.html | wc -l)  PIME残留=$(grep -o '>PIME<' /tmp/pg.html | wc -l)  网关tab=$(grep -c 'data-v=\"gateway\"' /tmp/pg.html)"
 grep -o '<title>[^<]*</title>' /tmp/pg.html | head -1
 
-echo "== 网关 Key 列表（应含 -gw-keys 种子 sk-212-biz-01，脱敏）"
+echo "== 网关 Key 列表（应含 -gw-keys 种子 ${BIZ_KEY:-}，脱敏）"
 curl -sk --cacert $CA -H "$K" $B/api/gwkeys; echo
 echo "== 网关 Adapter 列表"
 curl -sk --cacert $CA -H "$K" $B/api/gwadapters; echo
@@ -35,6 +35,6 @@ curl -sk --cacert $CA -H "$K" $B/api/gwadapters; echo
 curl -sk --cacert $CA -H "$K" -X DELETE $B/api/gwadapters/lora-demo; echo
 curl -sk --cacert $CA -H "$K" $B/api/gwadapters; echo
 
-echo "== 旧 Key 仍可用（sk-212-biz-01）"
-curl -sk --cacert $CA $GW/v1/chat/completions -H "Authorization: Bearer sk-212-biz-01" -H "Content-Type: application/json" \
+echo "== 旧 Key 仍可用（${BIZ_KEY:-}）"
+curl -sk --cacert $CA $GW/v1/chat/completions -H "Authorization: Bearer ${BIZ_KEY:-}" -H "Content-Type: application/json" \
   -d '{"model":"qwen2.5-0.5b-instruct","messages":[{"role":"user","content":"1+1=?"}],"max_tokens":8}' | head -c 120; echo

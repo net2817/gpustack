@@ -9,5 +9,5 @@ kubectl get pods -n pime 2>&1 | head -4
 echo "== gpu"
 nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader
 echo "== local deployments"
-curl -s -H "X-API-Key: pime-gpu01-admin" http://127.0.0.1:18090/api/deployments
+curl -s -H "X-API-Key: ${GPU01_ADMIN_KEY:-}" http://127.0.0.1:18090/api/deployments
 echo

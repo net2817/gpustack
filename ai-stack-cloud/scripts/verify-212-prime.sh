@@ -1,6 +1,6 @@
 #!/bin/bash
 # 212 验证脚本（Prime 风格控制台部署后探活）
-K=pime-212-admin
+K=${ADMIN_KEY:-}
 B=https://172.25.1.212:8090
 CA=/data/pime/pki/ca.crt
 echo "--- / 页面 ---"
